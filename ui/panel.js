@@ -372,6 +372,26 @@ export function createInspectorUI(store, options = {}) {
             </details>
         ` : '';
 
+        const hintsBlock = r.serverTransformHints?.length ? `
+            <div class="stti-notice">
+                <div class="stti-notice-title">后端二次转换提示（当前捕获自「浏览器 → 酒馆后端」阶段）</div>
+                <ul class="stti-notice-list">
+                    ${r.serverTransformHints.map(h => `<li>${escapeHtml(h)}</li>`).join('')}
+                </ul>
+            </div>
+        ` : '';
+
+        const customBodyBlock = (r.customIncludeBody || r.customExcludeBody) ? `
+            <details class="stti-card" open>
+                <summary class="stti-card-head">
+                    <strong>自定义附加/排除请求体参数 (custom_include_body / custom_exclude_body)</strong>
+                    <button type="button" class="stti-btn-mini" data-copy-field="customBody">复制</button>
+                </summary>
+                ${r.customIncludeBody ? `<div class="stti-sub-label">custom_include_body</div><pre class="stti-pre">${escapeHtml(r.customIncludeBody)}</pre>` : ''}
+                ${r.customExcludeBody ? `<div class="stti-sub-label">custom_exclude_body</div><pre class="stti-pre">${escapeHtml(r.customExcludeBody)}</pre>` : ''}
+            </details>
+        ` : '';
+
         return `
             <div class="stti-input-bar">
                 <div class="stti-input-summary">
@@ -392,6 +412,8 @@ export function createInspectorUI(store, options = {}) {
                 </div>
             </div>
             ${paramsStr ? `<div class="stti-params-line">${escapeHtml(paramsStr)}</div>` : ''}
+            ${hintsBlock}
+            ${customBodyBlock}
             ${toolsBlock}
             ${msgCards || '<div class="stti-list-empty">没有匹配该过滤条件的输入消息</div>'}
         `;
@@ -422,10 +444,11 @@ export function createInspectorUI(store, options = {}) {
                 <div class="stti-card-head"><strong>基础诊断信息</strong></div>
                 <div class="stti-kv">
                     <div><span>来源归类：</span><strong>${escapeHtml(r.sourceLabel)} / ${escapeHtml(r.taskLabel)}</strong></div>
-                    <div><span>通道类型：</span><strong>${r.transport === 'tavern-backend' ? '酒馆后端转发 (Same-Origin)' : '浏览器直连外部端点 (Direct External)'}</strong></div>
+                    <div><span>通道类型：</span><strong>${r.transport === 'tavern-backend' ? '酒馆后端转发 (Same-Origin · 转换前中间层)' : '浏览器直连外部端点 (Direct External · 最终真实报文)'}</strong></div>
                     <div><span>请求地址：</span><code>${escapeHtml(r.url)}</code></div>
                     <div><span>HTTP 状态：</span><strong>${r.httpStatus ?? '-'} ${escapeHtml(r.httpStatusText)}</strong></div>
                     <div><span>Token 统计：</span><strong>${r.usage ? escapeHtml(JSON.stringify(r.usage)) : '服务端未返回 usage 字段'}</strong></div>
+                    ${r.serverTransformHints?.length ? `<div><span>后端二次转换：</span><strong>${escapeHtml(r.serverTransformHints.join('；'))}</strong></div>` : ''}
                 </div>
             </div>
             <div class="stti-card">
@@ -566,6 +589,12 @@ export function createInspectorUI(store, options = {}) {
             else if (f === 'reasoning') copyText(currentRec.reasoning, target);
             else if (f === 'rawReply') copyText(currentRec.rawReply, target);
             else if (f === 'tools') copyText(JSON.stringify(currentRec.tools ?? [], null, 2), target);
+            else if (f === 'customBody') {
+                const blocks = [];
+                if (currentRec.customIncludeBody) blocks.push(`# custom_include_body\n${currentRec.customIncludeBody}`);
+                if (currentRec.customExcludeBody) blocks.push(`# custom_exclude_body\n${currentRec.customExcludeBody}`);
+                copyText(blocks.join('\n\n'), target);
+            }
             else if (f === 'allMessages') {
                 const txt = currentRec.messages.map(m => `=== [${m.index}] ${m.role}${m.name ? ` (${m.name})` : ''} ===\n${m.content}`).join('\n\n');
                 copyText(txt, target);

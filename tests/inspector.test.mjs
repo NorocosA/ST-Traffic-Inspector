@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { redactText, redactUrl, sanitizeHeaders, sanitizePayload } from '../core/redact.js';
 import { ACU_INTERNAL_FETCH_SYMBOL, classifyRequest, matchAiEndpoint } from '../core/classify.js';
-import { createSseAccumulator, extractRequestInput, parseJsonResponse, splitInlineThinkBlocks } from '../core/parser.js';
+import { createSseAccumulator, detectServerTransformHints, extractRequestInput, parseJsonResponse, splitInlineThinkBlocks } from '../core/parser.js';
 import { createTrafficStore } from '../core/interceptor.js';
 
 function makeSseResponse(chunks, contentType = 'text/event-stream; charset=utf-8', status = 200) {
@@ -268,4 +268,38 @@ test('classify & match: 正确匹配各类端点与忽略无关请求', () => {
     });
     assert.equal(cls.sourceId, 'baibai');
     assert.equal(cls.taskLabel, '柏宝书-Query重写');
+});
+
+test('parser: 准确检测酒馆后端二次转换提示并提取 custom_include_body / custom_exclude_body', () => {
+    const info = extractRequestInput({
+        chat_completion_source: 'custom',
+        model: 'pg-gemini-4-hydrogen',
+        custom_prompt_post_processing: 'merge',
+        custom_include_body: '{"reasoning_effort":"high"}',
+        custom_exclude_body: 'presence_penalty\nfrequency_penalty',
+        messages: [{ role: 'user', content: 'hi' }],
+    });
+    assert.equal(info.customIncludeBody, '{"reasoning_effort":"high"}');
+    assert.equal(info.customExcludeBody, 'presence_penalty\nfrequency_penalty');
+
+    const customHints = detectServerTransformHints({
+        chat_completion_source: 'custom',
+        custom_prompt_post_processing: 'merge',
+        custom_include_body: '{"reasoning_effort":"high"}',
+        custom_exclude_body: 'presence_penalty',
+    }, 'tavern-backend');
+    assert.equal(customHints.length, 3);
+    assert.ok(customHints[0].includes('merge'));
+
+    const googleHints = detectServerTransformHints({
+        chat_completion_source: 'makersuite',
+    }, 'tavern-backend');
+    assert.equal(googleHints.length, 1);
+    assert.ok(googleHints[0].includes('Gemini'));
+
+    // 外部直连不经酒馆后端转换，不应出现后端转换提示
+    assert.deepEqual(detectServerTransformHints({
+        chat_completion_source: 'makersuite',
+        custom_prompt_post_processing: 'merge',
+    }, 'direct-external'), []);
 });

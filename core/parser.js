@@ -168,7 +168,46 @@ export function extractRequestInput(payload) {
         tools,
         params,
         totalInputChars,
+        customIncludeBody: typeof payload.custom_include_body === 'string' ? payload.custom_include_body.trim() : '',
+        customExcludeBody: typeof payload.custom_exclude_body === 'string' ? payload.custom_exclude_body.trim() : '',
     };
+}
+
+/**
+ * 检测经酒馆后端转发的请求是否会在 Node 服务端经历二次协议转换或后处理。
+ * @param {any} payload
+ * @param {'tavern-backend' | 'direct-external'} transport
+ * @returns {string[]}
+ */
+export function detectServerTransformHints(payload, transport) {
+    if (transport !== 'tavern-backend' || !payload || typeof payload !== 'object') {
+        return [];
+    }
+    const hints = [];
+    const source = String(payload.chat_completion_source || '').toLowerCase();
+
+    if (source === 'makersuite' || source === 'vertexai') {
+        hints.push(`原生 ${source} 源：酒馆后端发送前会将 messages 转换为 Gemini 原生 contents / systemInstruction / generationConfig 格式`);
+    } else if (source === 'claude') {
+        hints.push('原生 Messages 协议源：酒馆后端发送前会拆分顶层 system 并按配置注入缓存断点等协议字段');
+    } else if (['ai21', 'mistralai', 'cohere', 'xai', 'deepseek', 'minimax'].includes(source)) {
+        hints.push(`原生 ${source} 源：酒馆后端发送前会按该服务商规则转换/合并消息结构`);
+    }
+
+    const postProc = String(payload.custom_prompt_post_processing || '').trim();
+    if (postProc && postProc.toLowerCase() !== 'none') {
+        hints.push(`提示词后处理（${postProc}）：酒馆后端发送前会对 messages 执行相邻角色合并/调整`);
+    }
+
+    if (typeof payload.custom_include_body === 'string' && payload.custom_include_body.trim()) {
+        hints.push('custom_include_body：酒馆后端发送前会将下方附加参数解析并合并进最终请求体');
+    }
+
+    if (typeof payload.custom_exclude_body === 'string' && payload.custom_exclude_body.trim()) {
+        hints.push('custom_exclude_body：酒馆后端发送前会从最终请求体中剔除指定字段');
+    }
+
+    return hints;
 }
 
 /**

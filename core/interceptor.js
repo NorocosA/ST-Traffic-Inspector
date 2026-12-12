@@ -13,7 +13,7 @@
  */
 
 import { classifyRequest, matchAiEndpoint } from './classify.js';
-import { createSseAccumulator, extractRequestInput, parseJsonResponse, splitInlineThinkBlocks } from './parser.js';
+import { createSseAccumulator, detectServerTransformHints, extractRequestInput, parseJsonResponse, splitInlineThinkBlocks } from './parser.js';
 import { redactText, redactUrl, sanitizeHeaders, sanitizePayload } from './redact.js';
 
 export const INSPECTOR_MARKER = Symbol.for('norocos.st-traffic-inspector.fetch-wrapper');
@@ -281,6 +281,9 @@ export function createTrafficStore(initialOptions = {}) {
                 messages: [],
                 tools: [],
                 totalInputChars: 0,
+                customIncludeBody: '',
+                customExcludeBody: '',
+                serverTransformHints: [],
                 rawRequestBody: null,
                 rawReply: '',
                 cleanReply: '',
@@ -307,6 +310,7 @@ export function createTrafficStore(initialOptions = {}) {
                 }
                 const sanitized = parsed ? sanitizePayload(parsed) : null;
                 const info = extractRequestInput(sanitized);
+                const serverTransformHints = detectServerTransformHints(sanitized, matched.transport);
                 const cls = classifyRequest({
                     url: rawUrl,
                     kind: matched.kind,
@@ -323,6 +327,9 @@ export function createTrafficStore(initialOptions = {}) {
                     tools: info.tools,
                     requestParams: info.params,
                     totalInputChars: info.totalInputChars,
+                    customIncludeBody: info.customIncludeBody,
+                    customExcludeBody: info.customExcludeBody,
+                    serverTransformHints,
                     rawRequestBody: sanitized ?? redactText(bodyText),
                 });
             }).catch(() => {});
@@ -403,6 +410,9 @@ export function createTrafficStore(initialOptions = {}) {
             finishReason: r.finishReason,
             totalInputChars: r.totalInputChars,
             requestParams: sanitizePayload(r.requestParams),
+            customIncludeBody: r.customIncludeBody || undefined,
+            customExcludeBody: r.customExcludeBody || undefined,
+            serverTransformHints: r.serverTransformHints?.length ? r.serverTransformHints : undefined,
             requestHeaders: r.requestHeaders,
             messages: r.messages,
             tools: r.tools,
@@ -441,6 +451,9 @@ export function createTrafficStore(initialOptions = {}) {
             lines.push(`- 时间：${new Date(r.startedAt).toLocaleTimeString()} | 耗时：${(r.durationMs / 1000).toFixed(2)}s | 状态：${r.status} (${r.httpStatus ?? '-'})`);
             lines.push(`- 通道：${r.transport} | 流式：${r.stream ? '是' : '否'} | 地址：\`${r.url}\``);
             lines.push(`- 规模：${u}`);
+            if (r.serverTransformHints?.length) {
+                lines.push(`- 后端二次转换提示：${r.serverTransformHints.join('；')}`);
+            }
             if (r.errorMessage) {
                 lines.push('', '### 报错信息', '```text', r.errorMessage, '```');
             }

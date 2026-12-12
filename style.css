@@ -499,6 +499,35 @@
     font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
 }
 
+.stti-notice {
+    background: rgba(56, 189, 248, 0.1);
+    border: 1px solid rgba(56, 189, 248, 0.3);
+    border-radius: 8px;
+    padding: 8px 12px;
+    font-size: 12px;
+    color: #bae6fd;
+}
+
+.stti-notice-title {
+    font-weight: 600;
+    margin-bottom: 4px;
+    color: #7dd3fc;
+}
+
+.stti-notice-list {
+    margin: 0;
+    padding-left: 18px;
+    line-height: 1.55;
+}
+
+.stti-sub-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: #94a3b8;
+    padding: 6px 12px 0;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
 .stti-msg-title {
     display: flex;
     align-items: center;
