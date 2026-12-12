@@ -132,7 +132,7 @@ function injectSettingsPanel(openFn) {
                 </label>
                 <label class="checkbox_label">
                     <input type="checkbox" id="stti-opt-hide-host" ${cur.hideExternalHostOnExport ? 'checked' : ''} />
-                    <span>导出报告时自动隐藏外部反代/中转域名</span>
+                    <span>自动隐藏外部反代/中转域名（面板展示与导出均防泄露）</span>
                 </label>
                 <div class="stti-setting-row">
                     <label for="stti-opt-max">内存中最多保留条数：</label>
@@ -158,6 +158,7 @@ function injectSettingsPanel(openFn) {
             const v = e.target.checked;
             store.setHideExternalHostOnExport(v);
             saveSettings({ hideExternalHostOnExport: v });
+            ui?.refresh();
         });
         wrap.querySelector('#stti-opt-max')?.addEventListener('change', (e) => {
             const n = Math.max(5, Math.min(500, Number(e.target.value) || 50));
