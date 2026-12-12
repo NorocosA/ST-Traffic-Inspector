@@ -32,20 +32,20 @@ test('redact: 彻底脱敏所有常见 Key、Header、URL 参数与 custom_inclu
     assert.equal(safeHeaders['Content-Type'], 'application/json');
 
     assert.equal(
-        redactUrl('https://user:pass@proxy.example.com/v1/models:generateContent?key=AIzaSyD1234567890abcdefghij12345', { hideExternalHost: true }),
-        '[REDACTED_HOST]/v1/models:generateContent?key=%5BREDACTED%5D',
+        redactUrl('https://user:pass@proxy.example.com/v1/models:generateContent?key=AIzaSyD1234567890abcdefghij12345'),
+        'https://REDACTED@proxy.example.com/v1/models:generateContent?key=%5BREDACTED%5D',
     );
 
     const payload = sanitizePayload({
         chat_completion_source: 'custom',
-        custom_url: 'https://my-secret-proxy.com/v1',
+        custom_url: 'https://user:pass@proxy.example.com/v1',
         proxy_password: 'sk-super-secret-password',
         custom_include_headers: JSON.stringify({ Authorization: 'Bearer sk-9876543210abcdef', 'X-Trace': 'ok' }),
         messages: [{ role: 'user', content: 'leak test Bearer sk-abcdef1234567890' }],
-    }, { hideExternalHost: true });
+    });
 
     assert.equal(payload.proxy_password, '[REDACTED]');
-    assert.equal(payload.custom_url, '[REDACTED_HOST]/v1');
+    assert.equal(payload.custom_url, 'https://REDACTED@proxy.example.com/v1');
     assert.ok(!payload.custom_include_headers.includes('sk-9876543210abcdef'));
     assert.ok(payload.custom_include_headers.includes('[REDACTED]'));
     assert.ok(!payload.messages[0].content.includes('sk-abcdef1234567890'));
@@ -243,10 +243,10 @@ test('shujuku 兼容：loading_order 链底拦截 + 零层接管取消 + pristin
     assert.equal(store.getRecords()[0].sourceId, 'baibai');
     assert.equal(store.getRecords()[0].taskLabel, '柏宝书-单楼摘要');
 
-    // 验证导出的 JSON 和 Markdown 不含任何明文 Key 或外部域名
+    // 验证导出的 JSON 和 Markdown 不含任何明文 Key，同时保留目标域名便于安全核查
     const exportedJson = store.buildSafeExportJson();
     assert.ok(!exportedJson.includes('sk-demo-secret-key-123456'));
-    assert.ok(!exportedJson.includes('api.provider.example'));
+    assert.ok(exportedJson.includes('api.provider.example'));
     const exportedMd = store.buildSafeExportMarkdown();
     assert.ok(exportedMd.includes('数据库接管后的完整原始正文'));
     assert.ok(!exportedMd.includes('sk-demo-secret-key-123456'));

@@ -14,7 +14,6 @@ const DEFAULT_SETTINGS = {
     enabled: true,
     showFab: true,
     maxRecords: 50,
-    hideExternalHostOnExport: true,
 };
 
 function getSTContext() {
@@ -59,7 +58,6 @@ const settings = loadSettings();
 const store = createTrafficStore({
     enabled: settings.enabled,
     maxRecords: settings.maxRecords,
-    hideExternalHostOnExport: settings.hideExternalHostOnExport,
 });
 store.install(window);
 
@@ -130,10 +128,6 @@ function injectSettingsPanel(openFn) {
                     <input type="checkbox" id="stti-opt-fab" ${cur.showFab ? 'checked' : ''} />
                     <span>显示页面右下角悬浮入口按钮</span>
                 </label>
-                <label class="checkbox_label">
-                    <input type="checkbox" id="stti-opt-hide-host" ${cur.hideExternalHostOnExport ? 'checked' : ''} />
-                    <span>自动隐藏外部反代/中转域名（面板展示与导出均防泄露）</span>
-                </label>
                 <div class="stti-setting-row">
                     <label for="stti-opt-max">内存中最多保留条数：</label>
                     <input type="number" id="stti-opt-max" class="text_pole" min="5" max="500" value="${cur.maxRecords}" style="width:90px;" />
@@ -153,12 +147,6 @@ function injectSettingsPanel(openFn) {
             const v = e.target.checked;
             ui?.setShowFab(v);
             saveSettings({ showFab: v });
-        });
-        wrap.querySelector('#stti-opt-hide-host')?.addEventListener('change', (e) => {
-            const v = e.target.checked;
-            store.setHideExternalHostOnExport(v);
-            saveSettings({ hideExternalHostOnExport: v });
-            ui?.refresh();
         });
         wrap.querySelector('#stti-opt-max')?.addEventListener('change', (e) => {
             const n = Math.max(5, Math.min(500, Number(e.target.value) || 50));
@@ -183,7 +171,6 @@ function mountUI() {
     const latest = loadSettings();
     store.setEnabled(latest.enabled);
     store.setMaxRecords(latest.maxRecords);
-    store.setHideExternalHostOnExport(latest.hideExternalHostOnExport);
 
     ui = createInspectorUI(store, {
         showFab: latest.showFab,

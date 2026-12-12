@@ -2,8 +2,6 @@
  * 请求透视镜可视化面板 UI（零外部依赖，兼容桌面端与移动端）。
  */
 
-import { sanitizePayload } from '../core/redact.js';
-
 function escapeHtml(str) {
     return String(str ?? '')
         .replace(/&/g, '&amp;')
@@ -333,11 +331,9 @@ export function createInspectorUI(store, options = {}) {
             return true;
         });
 
-    const hideHost = store.getHideExternalHostOnExport();
-    const safeParams = hideHost ? sanitizePayload(r.requestParams || {}, { hideExternalHost: true }) : (r.requestParams || {});
-    const paramsStr = Object.entries(safeParams)
-        .map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`)
-        .join(' | ');
+        const paramsStr = Object.entries(r.requestParams || {})
+            .map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`)
+            .join(' | ');
 
         const msgCards = filteredMsgs.map(m => {
             const key = `${r.id}:${m.index}`;
@@ -402,10 +398,6 @@ export function createInspectorUI(store, options = {}) {
     }
 
     function renderRawTab(r) {
-        const hideHost = store.getHideExternalHostOnExport();
-        const shownReqBody = hideHost && r.rawRequestBody && typeof r.rawRequestBody === 'object'
-            ? sanitizePayload(r.rawRequestBody, { hideExternalHost: true })
-            : r.rawRequestBody;
         return `
             <div class="stti-card">
                 <div class="stti-card-head">
@@ -419,21 +411,19 @@ export function createInspectorUI(store, options = {}) {
                     <strong>完整请求体 JSON（已脱敏）</strong>
                     <button type="button" class="stti-btn-mini" data-copy-field="rawRequestBody">复制</button>
                 </div>
-                <pre class="stti-pre">${escapeHtml(typeof shownReqBody === 'string' ? shownReqBody : JSON.stringify(shownReqBody ?? {}, null, 2))}</pre>
+                <pre class="stti-pre">${escapeHtml(typeof r.rawRequestBody === 'string' ? r.rawRequestBody : JSON.stringify(r.rawRequestBody ?? {}, null, 2))}</pre>
             </div>
         `;
     }
 
     function renderDiagTab(r) {
-        const hideHost = store.getHideExternalHostOnExport();
-        const shownUrl = hideHost ? r.safeExportUrl : r.url;
         return `
             <div class="stti-card">
                 <div class="stti-card-head"><strong>基础诊断信息</strong></div>
                 <div class="stti-kv">
                     <div><span>来源归类：</span><strong>${escapeHtml(r.sourceLabel)} / ${escapeHtml(r.taskLabel)}</strong></div>
                     <div><span>通道类型：</span><strong>${r.transport === 'tavern-backend' ? '酒馆后端转发 (Same-Origin)' : '浏览器直连外部端点 (Direct External)'}</strong></div>
-                    <div><span>请求地址：</span><code>${escapeHtml(shownUrl)}</code></div>
+                    <div><span>请求地址：</span><code>${escapeHtml(r.url)}</code></div>
                     <div><span>HTTP 状态：</span><strong>${r.httpStatus ?? '-'} ${escapeHtml(r.httpStatusText)}</strong></div>
                     <div><span>Token 统计：</span><strong>${r.usage ? escapeHtml(JSON.stringify(r.usage)) : '服务端未返回 usage 字段'}</strong></div>
                 </div>
@@ -580,13 +570,7 @@ export function createInspectorUI(store, options = {}) {
                 const txt = currentRec.messages.map(m => `=== [${m.index}] ${m.role}${m.name ? ` (${m.name})` : ''} ===\n${m.content}`).join('\n\n');
                 copyText(txt, target);
             } else if (f === 'rawResponsePreview') copyText(currentRec.rawResponsePreview, target);
-            else if (f === 'rawRequestBody') {
-                const hideHost = store.getHideExternalHostOnExport();
-                const body = hideHost && currentRec.rawRequestBody && typeof currentRec.rawRequestBody === 'object'
-                    ? sanitizePayload(currentRec.rawRequestBody, { hideExternalHost: true })
-                    : currentRec.rawRequestBody;
-                copyText(typeof body === 'string' ? body : JSON.stringify(body ?? {}, null, 2), target);
-            }
+            else if (f === 'rawRequestBody') copyText(typeof currentRec.rawRequestBody === 'string' ? currentRec.rawRequestBody : JSON.stringify(currentRec.rawRequestBody ?? {}, null, 2), target);
             else if (f === 'callerStack') copyText((currentRec.callerStack || []).join('\n'), target);
             return;
         }

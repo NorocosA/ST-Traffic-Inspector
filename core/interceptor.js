@@ -48,13 +48,11 @@ async function readRequestBodyText(input, init) {
  * @param {{
  *   maxRecords?: number,
  *   enabled?: boolean,
- *   hideExternalHostOnExport?: boolean,
  * }} [initialOptions]
  */
 export function createTrafficStore(initialOptions = {}) {
     let enabled = initialOptions.enabled ?? true;
     let maxRecords = initialOptions.maxRecords ?? 50;
-    let hideExternalHostOnExport = initialOptions.hideExternalHostOnExport ?? true;
     let seq = 0;
 
     /** @type {Array<any>} */
@@ -269,8 +267,7 @@ export function createTrafficStore(initialOptions = {}) {
                 httpStatus: null,
                 httpStatusText: '',
                 method,
-                url: redactUrl(rawUrl, { hideExternalHost: false }),
-                safeExportUrl: redactUrl(rawUrl, { hideExternalHost: true }),
+                url: redactUrl(rawUrl),
                 transport: matched.transport,
                 kind: matched.kind,
                 sourceId: 'main',
@@ -386,12 +383,10 @@ export function createTrafficStore(initialOptions = {}) {
     }
 
     /**
-     * 导出脱敏后的完整 JSON 数据（可选隐藏外部反代域名）。
+     * 导出脱敏后的完整 JSON 数据（抹除密钥与账密，保留目标域名以便透明核查第三方请求）。
      * @param {Array<any>} [subset]
-     * @param {{ hideExternalHost?: boolean }} [opts]
      */
-    function buildSafeExportJson(subset = records, opts = {}) {
-        const hideHost = opts.hideExternalHost ?? hideExternalHostOnExport;
+    function buildSafeExportJson(subset = records) {
         const safeItems = subset.map(r => ({
             id: r.id,
             time: new Date(r.startedAt).toISOString(),
@@ -403,11 +398,11 @@ export function createTrafficStore(initialOptions = {}) {
             task: r.taskLabel,
             model: r.model,
             stream: r.stream,
-            url: hideHost ? r.safeExportUrl : r.url,
+            url: r.url,
             usage: r.usage,
             finishReason: r.finishReason,
             totalInputChars: r.totalInputChars,
-            requestParams: sanitizePayload(r.requestParams, { hideExternalHost: hideHost }),
+            requestParams: sanitizePayload(r.requestParams),
             requestHeaders: r.requestHeaders,
             messages: r.messages,
             tools: r.tools,
@@ -429,14 +424,12 @@ export function createTrafficStore(initialOptions = {}) {
     /**
      * 导出人类可读的脱敏 Markdown 排查报告。
      * @param {Array<any>} [subset]
-     * @param {{ hideExternalHost?: boolean }} [opts]
      */
-    function buildSafeExportMarkdown(subset = records, opts = {}) {
-        const hideHost = opts.hideExternalHost ?? hideExternalHostOnExport;
+    function buildSafeExportMarkdown(subset = records) {
         const lines = [
             `# SillyTavern 请求透视镜脱敏报告`,
             `- 导出时间：${new Date().toLocaleString()}`,
-            `- 记录总数：${subset.length} 条（已自动脱敏 API Key / Token / 密码）`,
+            `- 记录总数：${subset.length} 条（已自动脱敏 API Key / Token / 密码，目标域名保持透明可见）`,
             '',
         ];
 
@@ -446,7 +439,7 @@ export function createTrafficStore(initialOptions = {}) {
                 : `输入约 ${r.totalInputChars} 字符 / 输出 ${r.rawReply.length} 字符`;
             lines.push(`## #${r.id} [${r.sourceLabel} · ${r.taskLabel}] ${r.model || '(未指定模型)'}`);
             lines.push(`- 时间：${new Date(r.startedAt).toLocaleTimeString()} | 耗时：${(r.durationMs / 1000).toFixed(2)}s | 状态：${r.status} (${r.httpStatus ?? '-'})`);
-            lines.push(`- 通道：${r.transport} | 流式：${r.stream ? '是' : '否'} | 地址：\`${hideHost ? r.safeExportUrl : r.url}\``);
+            lines.push(`- 通道：${r.transport} | 流式：${r.stream ? '是' : '否'} | 地址：\`${r.url}\``);
             lines.push(`- 规模：${u}`);
             if (r.errorMessage) {
                 lines.push('', '### 报错信息', '```text', r.errorMessage, '```');
@@ -489,8 +482,6 @@ export function createTrafficStore(initialOptions = {}) {
                 notify();
             }
         },
-        getHideExternalHostOnExport: () => hideExternalHostOnExport,
-        setHideExternalHostOnExport: (v) => { hideExternalHostOnExport = Boolean(v); notify(); },
         buildSafeExportJson,
         buildSafeExportMarkdown,
     };

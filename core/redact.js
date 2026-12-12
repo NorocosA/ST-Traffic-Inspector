@@ -63,12 +63,11 @@ export function redactText(text) {
 }
 
 /**
- * 脱敏 URL（抹除 query 中的 key/token 以及 URL 内嵌账密；可选隐藏外部域名）。
+ * 脱敏 URL（抹除 query 中的 key/token 以及 URL 内嵌账密，保留目标域名以便透明核查第三方请求）。
  * @param {string} rawUrl
- * @param {{ hideExternalHost?: boolean }} [options]
  * @returns {string}
  */
-export function redactUrl(rawUrl, options = {}) {
+export function redactUrl(rawUrl) {
     if (typeof rawUrl !== 'string' || !rawUrl) return '';
     try {
         const isRelative = rawUrl.startsWith('/');
@@ -88,9 +87,6 @@ export function redactUrl(rawUrl, options = {}) {
 
         if (isRelative) {
             return `${parsed.pathname}${parsed.search}`;
-        }
-        if (options.hideExternalHost && parsed.origin !== base) {
-            return `[REDACTED_HOST]${parsed.pathname}${parsed.search}`;
         }
         return parsed.href;
     } catch {
@@ -171,7 +167,7 @@ function sanitizeCustomIncludeHeaders(raw) {
 /**
  * 深度克隆并脱敏请求体 / 响应对象（不会修改原对象）。
  * @param {unknown} value
- * @param {{ hideExternalHost?: boolean, maxDepth?: number }} [options]
+ * @param {{ maxDepth?: number }} [options]
  * @param {number} [depth]
  * @returns {unknown}
  */
@@ -194,7 +190,7 @@ export function sanitizePayload(value, options = {}, depth = 0) {
         } else if (SENSITIVE_BODY_KEYS.has(lower)) {
             out[key] = val ? '[REDACTED]' : '';
         } else if (URL_BODY_KEYS.has(lower) && typeof val === 'string') {
-            out[key] = redactUrl(val, options);
+            out[key] = redactUrl(val);
         } else {
             out[key] = sanitizePayload(val, options, depth + 1);
         }

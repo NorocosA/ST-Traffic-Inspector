@@ -15,9 +15,9 @@
      - **柏宝书（`ST-BaiBai-Book`）**：单楼摘要、重摘要压缩、Query 重写、向量嵌入。
      - **龙血玄黄·数据库（`AlbusKen/shujuku`）**：零层接管、填表/更新、剧情推进、上下文工具传输、向量/重排、以及 OpenAI Chat / Responses / Messages / Gemini 四种直连协议。
      - **酒馆助手（`JS-Slash-Runner`）** 改写后的最终真实报文及其他第三方扩展。
-4. **隐私安全自动脱敏 & 一键导出排查**
-   - 实时自动打码 `Authorization`、`x-api-key`、`x-goog-api-key`、`proxy_password`、`custom_include_headers`、URL `key=` 参数及常见 `sk-` / `AIza` 密钥；导出时默认隐藏外部反代域名。
-   - 支持一键导出脱敏 **Markdown** 或 **JSON** 报告直接发给他人排查。
+4. **隐私安全自动脱敏 & 目标域名透明可查**
+   - 实时自动打码 `Authorization`、`x-api-key`、`x-goog-api-key`、`proxy_password`、`custom_include_headers`、URL `key=` 参数、URL 内嵌账密及常见 `sk-` / `AIza` 密钥；
+   - **保留目标请求域名透明可见**，方便安全审计与核查是否存在异常第三方请求；支持一键导出脱敏 **Markdown** 或 **JSON** 报告。
 
 ## 安装方式（通过 GitHub 链接一键安装）
 
