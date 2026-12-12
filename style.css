@@ -572,6 +572,13 @@
     gap: 8px;
 }
 
+#stti-opt-open {
+    width: auto;
+    min-width: fit-content;
+    white-space: nowrap;
+    padding: 6px 14px;
+}
+
 /* 移动端适配 */
 @media (max-width: 820px) {
     #stti-overlay {
