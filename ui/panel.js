@@ -96,6 +96,8 @@ export function createInspectorUI(store, options = {}) {
     let expandedMsgKeys = new Set();
     let expandAllMsgs = false;
     let showFab = options.showFab ?? true;
+    let layoutMode = 'wide'; // 'wide' | 'compact' | 'portrait'
+    let mobileView = 'list'; // 'list' | 'detail' (仅 portrait 单栏模式生效)
 
     // 1. 悬浮按钮（可拖拽）
     const fab = document.createElement('button');
@@ -106,14 +108,30 @@ export function createInspectorUI(store, options = {}) {
     if (!showFab) fab.classList.add('stti-hidden');
     document.body.appendChild(fab);
 
-    // 简易拖拽支持（区分点击和拖动）
+    // 简易拖拽支持（统一用 right + top 锚定，免疫酒馆 <=1000px 下 html transform+height:0 导致的 bottom 漂移）
+    let fabRight = 18;
+    let fabBottomOffset = 96; // 距底部距离，换算为 top = vh - fabBottomOffset - fabH
+
+    function positionFab() {
+        const vw = Math.round(window.visualViewport?.width || window.innerWidth || 1280);
+        const vh = Math.round(window.visualViewport?.height || window.innerHeight || 800);
+        const fabH = fab.offsetHeight || 34;
+        const fabW = fab.offsetWidth || 88;
+        fabRight = Math.max(8, Math.min(vw - fabW - 8, fabRight));
+        fabBottomOffset = Math.max(12, Math.min(vh - fabH - 12, fabBottomOffset));
+        const topPx = Math.max(8, vh - fabBottomOffset - fabH);
+        fab.style.right = `${Math.round(fabRight)}px`;
+        fab.style.top = `${Math.round(topPx)}px`;
+        fab.style.bottom = 'auto';
+    }
+
     let dragState = null;
     fab.addEventListener('pointerdown', (e) => {
         dragState = {
             startX: e.clientX,
             startY: e.clientY,
-            origRight: parseFloat(getComputedStyle(fab).right) || 18,
-            origBottom: parseFloat(getComputedStyle(fab).bottom) || 96,
+            origRight: fabRight,
+            origBottom: fabBottomOffset,
             moved: false,
         };
         fab.setPointerCapture?.(e.pointerId);
@@ -124,10 +142,9 @@ export function createInspectorUI(store, options = {}) {
         const dy = e.clientY - dragState.startY;
         if (Math.abs(dx) > 5 || Math.abs(dy) > 5) dragState.moved = true;
         if (!dragState.moved) return;
-        const nextRight = Math.max(8, Math.min(window.innerWidth - 70, dragState.origRight - dx));
-        const nextBottom = Math.max(8, Math.min(window.innerHeight - 44, dragState.origBottom - dy));
-        fab.style.right = `${nextRight}px`;
-        fab.style.bottom = `${nextBottom}px`;
+        fabRight = dragState.origRight - dx;
+        fabBottomOffset = dragState.origBottom - dy;
+        positionFab();
     });
     fab.addEventListener('pointerup', () => {
         const wasMoved = dragState?.moved;
@@ -179,10 +196,61 @@ export function createInspectorUI(store, options = {}) {
     `;
     document.body.appendChild(overlay);
 
+    const modalEl = overlay.querySelector('.stti-modal');
     const listEl = overlay.querySelector('#stti-list');
     const detailEl = overlay.querySelector('#stti-detail');
     const listSearchEl = overlay.querySelector('#stti-list-search');
     const toggleBtn = overlay.querySelector('[data-action="toggle-capture"]');
+
+    /**
+     * 根据当前可视区域宽高与长宽比，动态调整遮罩尺寸、弹窗布局模式、侧边栏宽度与悬浮球位置。
+     * 显式写入 --stti-vw / --stti-vh + top/left，彻底规避酒馆 <=1000px 下 html 零高度塌缩问题。
+     */
+    function applyDynamicLayout() {
+        const vw = Math.round(window.visualViewport?.width || window.innerWidth || 1280);
+        const vh = Math.round(window.visualViewport?.height || window.innerHeight || 800);
+        const aspect = vw / Math.max(1, vh);
+
+        overlay.style.setProperty('--stti-vw', `${vw}px`);
+        overlay.style.setProperty('--stti-vh', `${vh}px`);
+
+        let nextMode = 'wide';
+        if (vw < 680 || aspect < 0.98) {
+            nextMode = 'portrait';
+        } else if (vw < 960 || aspect < 1.18) {
+            nextMode = 'compact';
+        }
+
+        layoutMode = nextMode;
+        modalEl.dataset.layout = nextMode;
+        modalEl.dataset.mobileView = mobileView;
+
+        // 按当前视口比例动态写入 CSS 变量
+        if (nextMode === 'portrait') {
+            modalEl.style.setProperty('--stti-modal-w', `${vw}px`);
+            modalEl.style.setProperty('--stti-modal-h', `${vh}px`);
+            modalEl.style.setProperty('--stti-sidebar-w', '100%');
+        } else if (nextMode === 'compact') {
+            const sidebarW = Math.round(Math.max(215, Math.min(280, vw * 0.31)));
+            modalEl.style.setProperty('--stti-modal-w', `${Math.round(vw * 0.98)}px`);
+            modalEl.style.setProperty('--stti-modal-h', `${Math.round(vh * 0.94)}px`);
+            modalEl.style.setProperty('--stti-sidebar-w', `${sidebarW}px`);
+        } else {
+            const sidebarW = Math.round(Math.max(268, Math.min(360, vw * 0.25)));
+            const modalW = Math.round(Math.min(1440, vw * 0.94));
+            const modalH = Math.round(Math.min(940, vh * 0.9));
+            modalEl.style.setProperty('--stti-modal-w', `${modalW}px`);
+            modalEl.style.setProperty('--stti-modal-h', `${modalH}px`);
+            modalEl.style.setProperty('--stti-sidebar-w', `${sidebarW}px`);
+        }
+
+        positionFab();
+    }
+
+    window.addEventListener('resize', applyDynamicLayout, { passive: true });
+    window.addEventListener('orientationchange', applyDynamicLayout, { passive: true });
+    window.visualViewport?.addEventListener('resize', applyDynamicLayout, { passive: true });
+    applyDynamicLayout();
 
     function getFilteredRecords() {
         const all = store.getRecords();
@@ -486,6 +554,7 @@ export function createInspectorUI(store, options = {}) {
         detailEl.innerHTML = `
             <div class="stti-detail-head">
                 <div class="stti-detail-title">
+                    <button type="button" class="stti-btn-mini stti-back-btn" data-action="back-to-list">← 返回列表</button>
                     <span class="stti-badge ${escapeHtml(r.badgeClass)}">${escapeHtml(r.taskLabel)}</span>
                     <strong>#${r.id} ${escapeHtml(r.model || '(未指定模型)')}</strong>
                     <span class="stti-meta-pill">${r.stream ? '流式 SSE' : '非流式'}</span>
@@ -518,7 +587,11 @@ export function createInspectorUI(store, options = {}) {
 
     function open() {
         isOpen = true;
+        if (layoutMode === 'portrait') {
+            mobileView = 'list';
+        }
         overlay.classList.remove('stti-hidden');
+        applyDynamicLayout();
         renderAll();
     }
 
@@ -538,6 +611,10 @@ export function createInspectorUI(store, options = {}) {
 
         if (target.classList.contains('stti-item')) {
             selectedId = Number(target.dataset.id);
+            if (layoutMode === 'portrait') {
+                mobileView = 'detail';
+                modalEl.dataset.mobileView = 'detail';
+            }
             renderList();
             renderDetail();
             return;
@@ -606,9 +683,16 @@ export function createInspectorUI(store, options = {}) {
 
         const action = target.dataset.action;
         if (action === 'close') close();
+        else if (action === 'back-to-list') {
+            mobileView = 'list';
+            modalEl.dataset.mobileView = 'list';
+            renderList();
+        }
         else if (action === 'clear') {
             store.clear();
             selectedId = null;
+            mobileView = 'list';
+            modalEl.dataset.mobileView = 'list';
             expandedMsgKeys.clear();
             renderAll();
         } else if (action === 'toggle-capture') {

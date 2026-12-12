@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>请求透视镜 · 本地 HTTP 反代审查面板</title>
+    <link rel="stylesheet" href="/inspector/style.css" />
+</head>
+<body>
+    <div id="app" class="app" data-layout="wide" data-mobile-view="list">
+        <header class="topbar">
+            <div class="brand">
+                <div class="brand-title">
+                    <span class="live-dot" id="live-dot" title="实时连接状态"></span>
+                    <strong>请求透视镜 · 本地反代网关</strong>
+                    <span class="wire-pill">100% 最终真实上游报文</span>
+                </div>
+                <div class="brand-sub">兼容 SillyTavern · Luker · TauriTavern · 手机局域网（免 TLS 证书 · 自动脱敏密钥 · 透明展示目标域名）</div>
+            </div>
+            <div class="top-actions">
+                <button type="button" class="btn btn-accent" id="btn-setup">接入指南 / 配置</button>
+                <button type="button" class="btn" id="btn-toggle-capture">暂停录制</button>
+                <button type="button" class="btn" id="btn-export-md">导出 MD</button>
+                <button type="button" class="btn" id="btn-export-json">导出 JSON</button>
+                <button type="button" class="btn btn-danger" id="btn-clear">清空</button>
+            </div>
+        </header>
+
+        <section id="setup-drawer" class="setup-drawer hidden">
+            <div class="setup-grid">
+                <div class="setup-card">
+                    <h3>方式 1：动态多上游前缀（推荐，免配置同时抓多个中转站）</h3>
+                    <p class="setup-desc">粘贴你的任意中转站或官方 Base URL，下面会自动拼出接入地址，复制到 SillyTavern / Luker / TauriTavern / 柏宝书 / 龙血数据库即可：</p>
+                    <div class="setup-row">
+                        <input type="url" id="dyn-upstream-input" class="input" placeholder="例如 https://api.openai.com/v1 或公益站地址" />
+                    </div>
+                    <div class="setup-code-row">
+                        <span class="code-label">本机地址</span>
+                        <code id="dyn-local-url">http://127.0.0.1:18090/proxy/https://api.openai.com/v1</code>
+                        <button type="button" class="btn-mini" data-copy-target="dyn-local-url">复制</button>
+                    </div>
+                    <div id="dyn-lan-wrap" class="setup-code-row hidden">
+                        <span class="code-label">手机局域网</span>
+                        <code id="dyn-lan-url"></code>
+                        <button type="button" class="btn-mini" data-copy-target="dyn-lan-url">复制</button>
+                    </div>
+                </div>
+
+                <div class="setup-card">
+                    <h3>方式 2：默认上游 + 持久化设置</h3>
+                    <p class="setup-desc">设置默认上游后，客户端可直接填写 <code>http://127.0.0.1:端口/v1</code>（Gemini 原生填 <code>http://127.0.0.1:端口</code>）。</p>
+                    <div class="setup-row">
+                        <input type="url" id="default-upstream-input" class="input" placeholder="默认上游 Base URL（留空则仅用动态前缀模式）" />
+                        <button type="button" class="btn btn-accent" id="btn-save-config">保存生效</button>
+                    </div>
+                    <div class="setup-toggles">
+                        <label class="toggle-item">
+                            <input type="checkbox" id="opt-persist" checked />
+                            <span>自动落盘脱敏日志到 <code>proxy/logs/</code>（刷新页面不丢记录）</span>
+                        </label>
+                        <div class="setup-addr-hint" id="lan-hint"></div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <section class="toolbar" id="toolbar">
+            <div class="filters">
+                <button type="button" class="chip active" data-filter="all">全部</button>
+                <button type="button" class="chip" data-filter="main">主对话</button>
+                <button type="button" class="chip" data-filter="baibai">柏宝书</button>
+                <button type="button" class="chip" data-filter="shujuku">龙血数据库</button>
+                <button type="button" class="chip" data-filter="aux">向量/其他</button>
+                <button type="button" class="chip" data-filter="error">仅报错</button>
+            </div>
+            <input type="search" id="list-search" class="input search" placeholder="筛选模型 / 客户端 / 上游域名 / 关键词..." />
+        </section>
+
+        <main class="main">
+            <aside class="sidebar">
+                <div id="record-list" class="record-list"></div>
+            </aside>
+            <section id="detail-pane" class="detail">
+                <div class="empty">
+                    尚未捕获到请求。点右上角「接入指南 / 配置」复制反代地址填进 SillyTavern、Luker 或 TauriTavern 后，发送任意消息即可在此实时看到 100% 最终上游报文与原始未美化回复。
+                </div>
+            </section>
+        </main>
+    </div>
+
+    <script type="module" src="/inspector/app.js"></script>
+</body>
+</html>
