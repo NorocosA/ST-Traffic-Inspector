@@ -1,6 +1,6 @@
 /**
  * 请求过滤与来源分类模块：
- * 识别酒馆主对话、百宝书 (ST-BaiBai-Book)、龙血玄黄·数据库 (AlbusKen/shujuku)、
+ * 识别酒馆主对话、柏宝书 (ST-BaiBai-Book)、龙血玄黄·数据库 (AlbusKen/shujuku)、
  * 酒馆助手 (JS-Slash-Runner) 及各类直连/向量/重排请求。
  */
 
@@ -161,7 +161,7 @@ export function classifyRequest(ctx) {
         };
     }
 
-    // 2. 百宝书 (ST-BaiBai-Book)
+    // 2. 柏宝书 (ST-BaiBai-Book)
     const isBaiBaiStack = /ST-BaiBai-Book|baibai/i.test(stackText);
     const isBaiBaiPrompt =
         sample.includes('<nvwa_standalone_core>') ||
@@ -170,19 +170,19 @@ export function classifyRequest(ctx) {
         sample.includes('INTENT:') && sample.includes('Q1:');
 
     if (isBaiBaiStack || isBaiBaiPrompt) {
-        let taskLabel = '百宝书-记忆任务';
+        let taskLabel = '柏宝书-记忆任务';
         if (kind === 'embedding') {
-            taskLabel = '百宝书-向量嵌入';
+            taskLabel = '柏宝书-向量嵌入';
         } else if (sample.includes('INTENT') && /检索|query|重写/i.test(sample)) {
-            taskLabel = '百宝书-Query重写';
+            taskLabel = '柏宝书-Query重写';
         } else if (/重摘要|高层总结|合并以下.*摘要|resummary/i.test(sample)) {
-            taskLabel = '百宝书-重摘要压缩';
+            taskLabel = '柏宝书-重摘要压缩';
         } else if (sample.includes('你是严谨的剧情记忆整理员') || sample.includes('<nvwa_standalone_core>')) {
-            taskLabel = '百宝书-单楼摘要';
+            taskLabel = '柏宝书-单楼摘要';
         }
         return {
             sourceId: 'baibai',
-            sourceLabel: '百宝书',
+            sourceLabel: '柏宝书',
             taskLabel,
             badgeClass: 'stti-badge-baibai',
         };

@@ -124,7 +124,7 @@ function injectSettingsPanel(openFn) {
             <div class="inline-drawer-content stti-settings-content">
                 <label class="checkbox_label">
                     <input type="checkbox" id="stti-opt-enabled" ${cur.enabled ? 'checked' : ''} />
-                    <span>开启旁路抓包（自动脱敏 API Key，兼容百宝书与龙血数据库）</span>
+                    <span>开启旁路抓包（自动脱敏 API Key，兼容柏宝书与龙血数据库）</span>
                 </label>
                 <label class="checkbox_label">
                     <input type="checkbox" id="stti-opt-fab" ${cur.showFab ? 'checked' : ''} />

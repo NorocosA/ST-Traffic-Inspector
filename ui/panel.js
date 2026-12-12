@@ -161,7 +161,7 @@ export function createInspectorUI(store, options = {}) {
                 <div class="stti-filters">
                     <button type="button" class="stti-chip active" data-filter="all">全部</button>
                     <button type="button" class="stti-chip" data-filter="main">主对话</button>
-                    <button type="button" class="stti-chip" data-filter="baibai">百宝书</button>
+                    <button type="button" class="stti-chip" data-filter="baibai">柏宝书</button>
                     <button type="button" class="stti-chip" data-filter="shujuku">龙血数据库</button>
                     <button type="button" class="stti-chip" data-filter="aux">向量/其他</button>
                     <button type="button" class="stti-chip" data-filter="error">仅报错</button>
@@ -174,7 +174,7 @@ export function createInspectorUI(store, options = {}) {
                     <div class="stti-list" id="stti-list"></div>
                 </aside>
                 <section class="stti-detail" id="stti-detail">
-                    <div class="stti-empty">发送任意消息后，这里会实时展示主对话、百宝书、龙血数据库等全部请求的完整输入与原始回复。</div>
+                    <div class="stti-empty">发送任意消息后，这里会实时展示主对话、柏宝书、龙血数据库等全部请求的完整输入与原始回复。</div>
                 </section>
             </div>
         </div>

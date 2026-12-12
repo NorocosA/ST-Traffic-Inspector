@@ -241,7 +241,7 @@ test('shujuku 兼容：loading_order 链底拦截 + 零层接管取消 + pristin
     await new Promise(r => setTimeout(r, 30));
     assert.equal(store.getRecords().length, 3);
     assert.equal(store.getRecords()[0].sourceId, 'baibai');
-    assert.equal(store.getRecords()[0].taskLabel, '百宝书-单楼摘要');
+    assert.equal(store.getRecords()[0].taskLabel, '柏宝书-单楼摘要');
 
     // 验证导出的 JSON 和 Markdown 不含任何明文 Key 或外部域名
     const exportedJson = store.buildSafeExportJson();
@@ -267,5 +267,5 @@ test('classify & match: 正确匹配各类端点与忽略无关请求', () => {
         stack: ['at rewriteQuery (/scripts/extensions/third-party/ST-BaiBai-Book/dist/index.js:1:1)'],
     });
     assert.equal(cls.sourceId, 'baibai');
-    assert.equal(cls.taskLabel, '百宝书-Query重写');
+    assert.equal(cls.taskLabel, '柏宝书-Query重写');
 });
