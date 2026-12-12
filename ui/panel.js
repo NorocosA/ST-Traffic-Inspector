@@ -1,0 +1,658 @@
+/**
+ * 请求透视镜可视化面板 UI（零外部依赖，兼容桌面端与移动端）。
+ */
+
+function escapeHtml(str) {
+    return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function formatTime(ts) {
+    if (!ts) return '--:--:--';
+    const d = new Date(ts);
+    const pad = n => String(n).padStart(2, '0');
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function formatDuration(ms) {
+    if (!Number.isFinite(ms) || ms <= 0) return '0.0s';
+    return `${(ms / 1000).toFixed(ms < 10000 ? 2 : 1)}s`;
+}
+
+function formatChars(n) {
+    if (!Number.isFinite(n)) return '0';
+    if (n >= 10000) return `${(n / 10000).toFixed(2)}万字`;
+    return `${n.toLocaleString()}字`;
+}
+
+function prettyMaybeJson(str) {
+    if (typeof str !== 'string') return JSON.stringify(str ?? '', null, 2);
+    const trimmed = str.trim();
+    if (!trimmed) return '';
+    if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+        try {
+            return JSON.stringify(JSON.parse(trimmed), null, 2);
+        } catch {
+            return str;
+        }
+    }
+    return str;
+}
+
+async function copyText(text, btn) {
+    try {
+        await navigator.clipboard.writeText(text);
+        if (btn) {
+            const orig = btn.textContent;
+            btn.textContent = '已复制 ✓';
+            setTimeout(() => { btn.textContent = orig; }, 1200);
+        }
+    } catch {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+        if (btn) {
+            const orig = btn.textContent;
+            btn.textContent = '已复制 ✓';
+            setTimeout(() => { btn.textContent = orig; }, 1200);
+        }
+    }
+}
+
+function downloadFile(filename, content, mime = 'text/plain;charset=utf-8') {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/**
+ * 创建并挂载请求透视镜弹窗与悬浮按钮。
+ * @param {ReturnType<import('../core/interceptor.js').createTrafficStore>} store
+ * @param {{ showFab?: boolean, onSettingsChange?: (patch: Record<string, any>) => void }} options
+ */
+export function createInspectorUI(store, options = {}) {
+    let isOpen = false;
+    let selectedId = null;
+    let activeTab = 'reply'; // 'reply' | 'input' | 'raw' | 'diag'
+    let filterSource = 'all'; // 'all' | 'main' | 'baibai' | 'shujuku' | 'aux' | 'error'
+    let searchQuery = '';
+    let msgRoleFilter = 'all';
+    let msgSearchQuery = '';
+    let expandedMsgKeys = new Set();
+    let expandAllMsgs = false;
+    let showFab = options.showFab ?? true;
+
+    // 1. 悬浮按钮（可拖拽）
+    const fab = document.createElement('button');
+    fab.id = 'stti-fab';
+    fab.type = 'button';
+    fab.title = '打开请求透视镜 (Traffic Inspector)';
+    fab.innerHTML = `<span class="stti-fab-dot"></span><span class="stti-fab-label">透视</span><span class="stti-fab-count">0</span>`;
+    if (!showFab) fab.classList.add('stti-hidden');
+    document.body.appendChild(fab);
+
+    // 简易拖拽支持（区分点击和拖动）
+    let dragState = null;
+    fab.addEventListener('pointerdown', (e) => {
+        dragState = {
+            startX: e.clientX,
+            startY: e.clientY,
+            origRight: parseFloat(getComputedStyle(fab).right) || 18,
+            origBottom: parseFloat(getComputedStyle(fab).bottom) || 96,
+            moved: false,
+        };
+        fab.setPointerCapture?.(e.pointerId);
+    });
+    fab.addEventListener('pointermove', (e) => {
+        if (!dragState) return;
+        const dx = e.clientX - dragState.startX;
+        const dy = e.clientY - dragState.startY;
+        if (Math.abs(dx) > 5 || Math.abs(dy) > 5) dragState.moved = true;
+        if (!dragState.moved) return;
+        const nextRight = Math.max(8, Math.min(window.innerWidth - 70, dragState.origRight - dx));
+        const nextBottom = Math.max(8, Math.min(window.innerHeight - 44, dragState.origBottom - dy));
+        fab.style.right = `${nextRight}px`;
+        fab.style.bottom = `${nextBottom}px`;
+    });
+    fab.addEventListener('pointerup', () => {
+        const wasMoved = dragState?.moved;
+        dragState = null;
+        if (!wasMoved) open();
+    });
+
+    // 2. 模态审查面板
+    const overlay = document.createElement('div');
+    overlay.id = 'stti-overlay';
+    overlay.className = 'stti-hidden';
+    overlay.innerHTML = `
+        <div class="stti-modal" role="dialog" aria-label="请求透视镜">
+            <div class="stti-header">
+                <div class="stti-title-wrap">
+                    <span class="stti-title">请求透视镜 · Traffic Inspector</span>
+                    <span class="stti-subtitle">完整输入 & 原始未美化回复（已自动脱敏 Key）</span>
+                </div>
+                <div class="stti-header-actions">
+                    <button type="button" class="stti-btn" data-action="toggle-capture">暂停录制</button>
+                    <button type="button" class="stti-btn" data-action="export-md" title="导出可读 Markdown 脱敏排查报告">导出 MD</button>
+                    <button type="button" class="stti-btn" data-action="export-json" title="导出完整 JSON 脱敏数据">导出 JSON</button>
+                    <button type="button" class="stti-btn stti-btn-danger" data-action="clear">清空</button>
+                    <button type="button" class="stti-btn stti-btn-close" data-action="close" title="关闭 (ESC)">✕</button>
+                </div>
+            </div>
+
+            <div class="stti-toolbar">
+                <div class="stti-filters">
+                    <button type="button" class="stti-chip active" data-filter="all">全部</button>
+                    <button type="button" class="stti-chip" data-filter="main">主对话</button>
+                    <button type="button" class="stti-chip" data-filter="baibai">百宝书</button>
+                    <button type="button" class="stti-chip" data-filter="shujuku">龙血数据库</button>
+                    <button type="button" class="stti-chip" data-filter="aux">向量/其他</button>
+                    <button type="button" class="stti-chip" data-filter="error">仅报错</button>
+                </div>
+                <input type="search" class="stti-search" id="stti-list-search" placeholder="筛选模型 / 任务 / 内容关键词..." />
+            </div>
+
+            <div class="stti-body">
+                <aside class="stti-sidebar">
+                    <div class="stti-list" id="stti-list"></div>
+                </aside>
+                <section class="stti-detail" id="stti-detail">
+                    <div class="stti-empty">发送任意消息后，这里会实时展示主对话、百宝书、龙血数据库等全部请求的完整输入与原始回复。</div>
+                </section>
+            </div>
+        </div>
+    `;
+    document.body.appendChild(overlay);
+
+    const listEl = overlay.querySelector('#stti-list');
+    const detailEl = overlay.querySelector('#stti-detail');
+    const listSearchEl = overlay.querySelector('#stti-list-search');
+    const toggleBtn = overlay.querySelector('[data-action="toggle-capture"]');
+
+    function getFilteredRecords() {
+        const all = store.getRecords();
+        const kw = searchQuery.trim().toLowerCase();
+        return all.filter(r => {
+            if (filterSource === 'main' && r.sourceId !== 'main') return false;
+            if (filterSource === 'baibai' && r.sourceId !== 'baibai') return false;
+            if (filterSource === 'shujuku' && r.sourceId !== 'shujuku') return false;
+            if (filterSource === 'aux' && !['vector', 'other-ext'].includes(r.sourceId)) return false;
+            if (filterSource === 'error' && r.status !== 'error') return false;
+            if (kw) {
+                const hay = `${r.model} ${r.sourceLabel} ${r.taskLabel} ${r.errorMessage} ${r.rawReply.slice(0, 600)}`.toLowerCase();
+                if (!hay.includes(kw)) return false;
+            }
+            return true;
+        });
+    }
+
+    function updateFab() {
+        const all = store.getRecords();
+        const hasPending = all.some(r => r.status === 'pending');
+        fab.classList.toggle('stti-fab-pending', hasPending);
+        fab.classList.toggle('stti-fab-paused', !store.isEnabled());
+        const countEl = fab.querySelector('.stti-fab-count');
+        if (countEl) countEl.textContent = String(all.length);
+    }
+
+    function renderList() {
+        const items = getFilteredRecords();
+        if (selectedId === null && items.length > 0) {
+            selectedId = items[0].id;
+        } else if (selectedId !== null && !items.some(r => r.id === selectedId)) {
+            selectedId = items[0]?.id ?? null;
+        }
+
+        if (items.length === 0) {
+            listEl.innerHTML = `<div class="stti-list-empty">暂无匹配的请求记录</div>`;
+            return;
+        }
+
+        listEl.innerHTML = items.map(r => {
+            const active = r.id === selectedId ? 'active' : '';
+            const statusIcon = r.status === 'pending'
+                ? '<span class="stti-status stti-st-pending">进行中…</span>'
+                : r.status === 'success'
+                    ? '<span class="stti-status stti-st-ok">成功</span>'
+                    : r.status === 'aborted'
+                        ? '<span class="stti-status stti-st-abort">已中止</span>'
+                        : `<span class="stti-status stti-st-err">失败 ${r.httpStatus || ''}</span>`;
+            const usageStr = r.usage
+                ? `↑${(r.usage.promptTokens ?? 0).toLocaleString()} ↓${(r.usage.completionTokens ?? 0).toLocaleString()}`
+                : `入${formatChars(r.totalInputChars)} · 出${formatChars(r.rawReply.length)}`;
+
+            return `
+                <div class="stti-item ${active}" data-id="${r.id}">
+                    <div class="stti-item-top">
+                        <span class="stti-badge ${escapeHtml(r.badgeClass)}">${escapeHtml(r.taskLabel)}</span>
+                        <span class="stti-time">${formatTime(r.startedAt)}</span>
+                    </div>
+                    <div class="stti-item-model" title="${escapeHtml(r.model)}">
+                        ${escapeHtml(r.model || '(未指定模型)')}
+                    </div>
+                    <div class="stti-item-meta">
+                        <span>${r.stream ? '流式' : '非流'}</span>
+                        <span>${usageStr}</span>
+                        <span>${formatDuration(r.durationMs)}</span>
+                        ${statusIcon}
+                    </div>
+                </div>
+            `;
+        }).join('');
+    }
+
+    function renderReplyTab(r) {
+        const parts = [];
+
+        if (r.errorMessage) {
+            parts.push(`
+                <div class="stti-card stti-card-error">
+                    <div class="stti-card-head">
+                        <strong>报错信息 (HTTP ${r.httpStatus ?? '-'})</strong>
+                        <button type="button" class="stti-btn-mini" data-copy-field="error">复制</button>
+                    </div>
+                    <pre class="stti-pre">${escapeHtml(r.errorMessage)}</pre>
+                </div>
+            `);
+        }
+
+        if (r.reasoning) {
+            parts.push(`
+                <details class="stti-card stti-card-think" open>
+                    <summary class="stti-card-head">
+                        <strong>思考过程 / Reasoning (${formatChars(r.reasoning.length)})</strong>
+                        <button type="button" class="stti-btn-mini" data-copy-field="reasoning">复制思考</button>
+                    </summary>
+                    <pre class="stti-pre">${escapeHtml(r.reasoning)}</pre>
+                </details>
+            `);
+        }
+
+        if (r.toolCalls && r.toolCalls.length > 0) {
+            const toolsHtml = r.toolCalls.map((tc, i) => `
+                <div class="stti-tool-item">
+                    <div class="stti-tool-head">
+                        <span>#${i + 1} <strong>${escapeHtml(tc?.function?.name || tc?.name || 'unknown_tool')}</strong> ${tc?.id ? `<code>${escapeHtml(tc.id)}</code>` : ''}</span>
+                        <button type="button" class="stti-btn-mini" data-copy-tool-call="${i}">复制参数</button>
+                    </div>
+                    <pre class="stti-pre">${escapeHtml(prettyMaybeJson(tc?.function?.arguments ?? tc?.arguments ?? tc))}</pre>
+                </div>
+            `).join('');
+            parts.push(`
+                <div class="stti-card stti-card-tools">
+                    <div class="stti-card-head">
+                        <strong>工具调用 (Tool Calls · ${r.toolCalls.length} 个)</strong>
+                    </div>
+                    ${toolsHtml}
+                </div>
+            `);
+        }
+
+        parts.push(`
+            <div class="stti-card">
+                <div class="stti-card-head">
+                    <strong>原始未美化回复 (${formatChars(r.rawReply.length)}${r.finishReason ? ` · finish: ${escapeHtml(r.finishReason)}` : ''})</strong>
+                    <div class="stti-card-actions">
+                        <button type="button" class="stti-btn-mini" data-copy-field="rawReply">复制全文</button>
+                    </div>
+                </div>
+                <pre class="stti-pre">${r.rawReply ? escapeHtml(r.rawReply) : (r.status === 'pending' ? '(正在等待模型返回…)' : '(无文本正文输出，请查看上方工具调用或原始响应包)')}</pre>
+            </div>
+        `);
+
+        return parts.join('');
+    }
+
+    function renderInputTab(r) {
+        const kw = msgSearchQuery.trim().toLowerCase();
+        const totalMsgChars = r.messages.reduce((s, m) => s + m.chars, 0) || 1;
+
+        const filteredMsgs = r.messages.filter(m => {
+            if (msgRoleFilter !== 'all' && m.role !== msgRoleFilter) return false;
+            if (kw) {
+                const hay = `${m.role} ${m.name || ''} ${m.content} ${m.toolCalls ? JSON.stringify(m.toolCalls) : ''}`.toLowerCase();
+                if (!hay.includes(kw)) return false;
+            }
+            return true;
+        });
+
+        const paramsStr = Object.entries(r.requestParams || {})
+            .map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`)
+            .join(' | ');
+
+        const msgCards = filteredMsgs.map(m => {
+            const key = `${r.id}:${m.index}`;
+            const isLong = m.content.length > 420 || Boolean(m.toolCalls?.length);
+            const isExpanded = expandAllMsgs || expandedMsgKeys.has(key) || !isLong;
+            const pct = Math.min(100, Math.max(1, Math.round((m.chars / totalMsgChars) * 100)));
+            const shownText = isExpanded ? m.content : `${m.content.slice(0, 420)}\n…（已折叠剩余 ${(m.content.length - 420).toLocaleString()} 字，点右侧「展开全文」查看 100% 完整内容）`;
+
+            return `
+                <div class="stti-msg-card">
+                    <div class="stti-msg-head">
+                        <div class="stti-msg-title">
+                            <span class="stti-role stti-role-${escapeHtml(m.role)}">${escapeHtml(m.role)}</span>
+                            <span class="stti-msg-idx">#${m.index}${m.name ? ` · ${escapeHtml(m.name)}` : ''}</span>
+                            <span class="stti-msg-size">${formatChars(m.chars)} (${pct}%)</span>
+                        </div>
+                        <div class="stti-card-actions">
+                            ${isLong ? `<button type="button" class="stti-btn-mini" data-toggle-msg="${key}">${isExpanded ? '折叠' : '展开全文'}</button>` : ''}
+                            <button type="button" class="stti-btn-mini" data-copy-msg="${m.index}">复制</button>
+                        </div>
+                    </div>
+                    <div class="stti-bar"><div class="stti-bar-fill" style="width:${pct}%"></div></div>
+                    <pre class="stti-pre">${escapeHtml(shownText)}</pre>
+                    ${isExpanded && m.toolCalls?.length ? `<pre class="stti-pre stti-pre-sub">${escapeHtml(JSON.stringify(m.toolCalls, null, 2))}</pre>` : ''}
+                </div>
+            `;
+        }).join('');
+
+        const toolsBlock = r.tools?.length ? `
+            <details class="stti-card">
+                <summary class="stti-card-head">
+                    <strong>附带工具定义 (tools · ${r.tools.length} 个 · ${formatChars(JSON.stringify(r.tools).length)})</strong>
+                    <button type="button" class="stti-btn-mini" data-copy-field="tools">复制 tools</button>
+                </summary>
+                <pre class="stti-pre">${escapeHtml(JSON.stringify(r.tools, null, 2))}</pre>
+            </details>
+        ` : '';
+
+        return `
+            <div class="stti-input-bar">
+                <div class="stti-input-summary">
+                    共 <strong>${r.messages.length}</strong> 条消息，总计 <strong>${formatChars(r.totalInputChars)}</strong>
+                    ${r.tools?.length ? `（含 ${r.tools.length} 个工具定义）` : ''}
+                </div>
+                <div class="stti-input-controls">
+                    <select class="stti-select" id="stti-role-filter">
+                        <option value="all" ${msgRoleFilter === 'all' ? 'selected' : ''}>全部角色</option>
+                        <option value="system" ${msgRoleFilter === 'system' ? 'selected' : ''}>system</option>
+                        <option value="user" ${msgRoleFilter === 'user' ? 'selected' : ''}>user</option>
+                        <option value="assistant" ${msgRoleFilter === 'assistant' ? 'selected' : ''}>assistant</option>
+                        <option value="tool" ${msgRoleFilter === 'tool' ? 'selected' : ''}>tool</option>
+                    </select>
+                    <input type="search" class="stti-search stti-search-sm" id="stti-msg-search" value="${escapeHtml(msgSearchQuery)}" placeholder="在大卡输入中搜索关键词..." />
+                    <button type="button" class="stti-btn-mini" data-action="toggle-expand-all">${expandAllMsgs ? '全部折叠' : '全部展开'}</button>
+                    <button type="button" class="stti-btn-mini" data-copy-field="allMessages">复制全部输入</button>
+                </div>
+            </div>
+            ${paramsStr ? `<div class="stti-params-line">${escapeHtml(paramsStr)}</div>` : ''}
+            ${toolsBlock}
+            ${msgCards || '<div class="stti-list-empty">没有匹配该过滤条件的输入消息</div>'}
+        `;
+    }
+
+    function renderRawTab(r) {
+        return `
+            <div class="stti-card">
+                <div class="stti-card-head">
+                    <strong>原始响应包（已脱敏 · ${escapeHtml(r.responseContentType || 'unknown')}${r.sseChunkCount ? ` · ${r.sseChunkCount} 个 SSE 事件` : ''}）</strong>
+                    <button type="button" class="stti-btn-mini" data-copy-field="rawResponsePreview">复制</button>
+                </div>
+                <pre class="stti-pre">${escapeHtml(r.rawResponsePreview || '(尚无原始响应内容)')}</pre>
+            </div>
+            <div class="stti-card">
+                <div class="stti-card-head">
+                    <strong>完整请求体 JSON（已脱敏）</strong>
+                    <button type="button" class="stti-btn-mini" data-copy-field="rawRequestBody">复制</button>
+                </div>
+                <pre class="stti-pre">${escapeHtml(typeof r.rawRequestBody === 'string' ? r.rawRequestBody : JSON.stringify(r.rawRequestBody ?? {}, null, 2))}</pre>
+            </div>
+        `;
+    }
+
+    function renderDiagTab(r) {
+        return `
+            <div class="stti-card">
+                <div class="stti-card-head"><strong>基础诊断信息</strong></div>
+                <div class="stti-kv">
+                    <div><span>来源归类：</span><strong>${escapeHtml(r.sourceLabel)} / ${escapeHtml(r.taskLabel)}</strong></div>
+                    <div><span>通道类型：</span><strong>${r.transport === 'tavern-backend' ? '酒馆后端转发 (Same-Origin)' : '浏览器直连外部端点 (Direct External)'}</strong></div>
+                    <div><span>请求地址：</span><code>${escapeHtml(r.url)}</code></div>
+                    <div><span>HTTP 状态：</span><strong>${r.httpStatus ?? '-'} ${escapeHtml(r.httpStatusText)}</strong></div>
+                    <div><span>Token 统计：</span><strong>${r.usage ? escapeHtml(JSON.stringify(r.usage)) : '服务端未返回 usage 字段'}</strong></div>
+                </div>
+            </div>
+            <div class="stti-card">
+                <div class="stti-card-head"><strong>请求头（敏感项已打码）</strong></div>
+                <pre class="stti-pre">${escapeHtml(JSON.stringify(r.requestHeaders ?? {}, null, 2))}</pre>
+            </div>
+            <div class="stti-card">
+                <div class="stti-card-head">
+                    <strong>JS 调用栈 (Caller Stack · 定位触发插件)</strong>
+                    <button type="button" class="stti-btn-mini" data-copy-field="callerStack">复制</button>
+                </div>
+                <pre class="stti-pre">${escapeHtml((r.callerStack || []).join('\n') || '(无调用栈)')}</pre>
+            </div>
+        `;
+    }
+
+    function renderDetail() {
+        const items = getFilteredRecords();
+        const r = items.find(x => x.id === selectedId);
+        if (!r) {
+            detailEl.innerHTML = `<div class="stti-empty">请选择左侧任意一条请求记录查看完整输入与原始回复。</div>`;
+            return;
+        }
+
+        const usageBadge = r.usage
+            ? `Token: ↑${(r.usage.promptTokens ?? '?').toLocaleString()} / ↓${(r.usage.completionTokens ?? '?').toLocaleString()}${r.usage.reasoningTokens ? ` (思考 ${r.usage.reasoningTokens})` : ''}`
+            : `输入 ${formatChars(r.totalInputChars)} · 输出 ${formatChars(r.rawReply.length)}`;
+
+        let tabContent = '';
+        if (activeTab === 'reply') tabContent = renderReplyTab(r);
+        else if (activeTab === 'input') tabContent = renderInputTab(r);
+        else if (activeTab === 'raw') tabContent = renderRawTab(r);
+        else tabContent = renderDiagTab(r);
+
+        detailEl.innerHTML = `
+            <div class="stti-detail-head">
+                <div class="stti-detail-title">
+                    <span class="stti-badge ${escapeHtml(r.badgeClass)}">${escapeHtml(r.taskLabel)}</span>
+                    <strong>#${r.id} ${escapeHtml(r.model || '(未指定模型)')}</strong>
+                    <span class="stti-meta-pill">${r.stream ? '流式 SSE' : '非流式'}</span>
+                    <span class="stti-meta-pill">${formatDuration(r.durationMs)}</span>
+                    <span class="stti-meta-pill">${escapeHtml(usageBadge)}</span>
+                </div>
+                <div class="stti-detail-actions">
+                    <button type="button" class="stti-btn-mini" data-action="export-single-md">导出此条 MD</button>
+                    <button type="button" class="stti-btn-mini" data-action="export-single-json">导出此条 JSON</button>
+                </div>
+            </div>
+            <div class="stti-tabs">
+                <button type="button" class="stti-tab ${activeTab === 'reply' ? 'active' : ''}" data-tab="reply">原始回复</button>
+                <button type="button" class="stti-tab ${activeTab === 'input' ? 'active' : ''}" data-tab="input">完整输入 (${r.messages.length})</button>
+                <button type="button" class="stti-tab ${activeTab === 'raw' ? 'active' : ''}" data-tab="raw">原始响应包</button>
+                <button type="button" class="stti-tab ${activeTab === 'diag' ? 'active' : ''}" data-tab="diag">调用诊断</button>
+            </div>
+            <div class="stti-detail-scroll">${tabContent}</div>
+        `;
+    }
+
+    function renderAll() {
+        updateFab();
+        toggleBtn.textContent = store.isEnabled() ? '暂停录制' : '恢复录制';
+        toggleBtn.classList.toggle('stti-btn-warn', !store.isEnabled());
+        if (!isOpen) return;
+        renderList();
+        renderDetail();
+    }
+
+    function open() {
+        isOpen = true;
+        overlay.classList.remove('stti-hidden');
+        renderAll();
+    }
+
+    function close() {
+        isOpen = false;
+        overlay.classList.add('stti-hidden');
+    }
+
+    // 事件绑定
+    overlay.addEventListener('click', (e) => {
+        if (e.target === overlay) {
+            close();
+            return;
+        }
+        const target = e.target.closest('button, .stti-item');
+        if (!target) return;
+
+        if (target.classList.contains('stti-item')) {
+            selectedId = Number(target.dataset.id);
+            renderList();
+            renderDetail();
+            return;
+        }
+
+        if (target.dataset.filter) {
+            filterSource = target.dataset.filter;
+            overlay.querySelectorAll('.stti-chip').forEach(el => {
+                el.classList.toggle('active', el.dataset.filter === filterSource);
+            });
+            renderList();
+            renderDetail();
+            return;
+        }
+
+        if (target.dataset.tab) {
+            activeTab = target.dataset.tab;
+            renderDetail();
+            return;
+        }
+
+        if (target.dataset.toggleMsg) {
+            const k = target.dataset.toggleMsg;
+            if (expandedMsgKeys.has(k)) expandedMsgKeys.delete(k);
+            else expandedMsgKeys.add(k);
+            renderDetail();
+            return;
+        }
+
+        const currentRec = store.getRecords().find(r => r.id === selectedId);
+
+        if (target.dataset.copyMsg !== undefined && currentRec) {
+            const idx = Number(target.dataset.copyMsg);
+            const msg = currentRec.messages[idx];
+            if (msg) copyText(msg.content, target);
+            return;
+        }
+
+        if (target.dataset.copyToolCall !== undefined && currentRec) {
+            const idx = Number(target.dataset.copyToolCall);
+            const tc = currentRec.toolCalls?.[idx];
+            if (tc) copyText(prettyMaybeJson(tc?.function?.arguments ?? tc?.arguments ?? tc), target);
+            return;
+        }
+
+        if (target.dataset.copyField && currentRec) {
+            const f = target.dataset.copyField;
+            if (f === 'error') copyText(currentRec.errorMessage, target);
+            else if (f === 'reasoning') copyText(currentRec.reasoning, target);
+            else if (f === 'rawReply') copyText(currentRec.rawReply, target);
+            else if (f === 'tools') copyText(JSON.stringify(currentRec.tools ?? [], null, 2), target);
+            else if (f === 'allMessages') {
+                const txt = currentRec.messages.map(m => `=== [${m.index}] ${m.role}${m.name ? ` (${m.name})` : ''} ===\n${m.content}`).join('\n\n');
+                copyText(txt, target);
+            } else if (f === 'rawResponsePreview') copyText(currentRec.rawResponsePreview, target);
+            else if (f === 'rawRequestBody') copyText(typeof currentRec.rawRequestBody === 'string' ? currentRec.rawRequestBody : JSON.stringify(currentRec.rawRequestBody ?? {}, null, 2), target);
+            else if (f === 'callerStack') copyText((currentRec.callerStack || []).join('\n'), target);
+            return;
+        }
+
+        const action = target.dataset.action;
+        if (action === 'close') close();
+        else if (action === 'clear') {
+            store.clear();
+            selectedId = null;
+            expandedMsgKeys.clear();
+            renderAll();
+        } else if (action === 'toggle-capture') {
+            const next = !store.isEnabled();
+            store.setEnabled(next);
+            options.onSettingsChange?.({ enabled: next });
+        } else if (action === 'toggle-expand-all') {
+            expandAllMsgs = !expandAllMsgs;
+            renderDetail();
+        } else if (action === 'export-json') {
+            const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+            downloadFile(`st-traffic-safe-${ts}.json`, store.buildSafeExportJson(getFilteredRecords()), 'application/json;charset=utf-8');
+        } else if (action === 'export-md') {
+            const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+            downloadFile(`st-traffic-safe-${ts}.md`, store.buildSafeExportMarkdown(getFilteredRecords()), 'text/markdown;charset=utf-8');
+        } else if (action === 'export-single-json' && currentRec) {
+            downloadFile(`st-request-${currentRec.id}.json`, store.buildSafeExportJson([currentRec]), 'application/json;charset=utf-8');
+        } else if (action === 'export-single-md' && currentRec) {
+            downloadFile(`st-request-${currentRec.id}.md`, store.buildSafeExportMarkdown([currentRec]), 'text/markdown;charset=utf-8');
+        }
+    });
+
+    listSearchEl.addEventListener('input', () => {
+        searchQuery = listSearchEl.value;
+        renderList();
+        renderDetail();
+    });
+
+    detailEl.addEventListener('change', (e) => {
+        if (e.target.id === 'stti-role-filter') {
+            msgRoleFilter = e.target.value;
+            renderDetail();
+        }
+    });
+
+    detailEl.addEventListener('input', (e) => {
+        if (e.target.id === 'stti-msg-search') {
+            msgSearchQuery = e.target.value;
+            renderDetail();
+            const el = detailEl.querySelector('#stti-msg-search');
+            if (el) {
+                el.focus();
+                el.setSelectionRange(el.value.length, el.value.length);
+            }
+        }
+    });
+
+    window.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && isOpen) close();
+    });
+
+    store.subscribe(() => {
+        if (!isOpen) {
+            updateFab();
+            return;
+        }
+        // 当用户在搜索框打字时避免打断焦点
+        const activeId = document.activeElement?.id;
+        if (activeId === 'stti-msg-search' || activeId === 'stti-list-search') {
+            updateFab();
+            renderList();
+            return;
+        }
+        renderAll();
+    });
+
+    return {
+        open,
+        close,
+        setShowFab: (v) => {
+            showFab = Boolean(v);
+            fab.classList.toggle('stti-hidden', !showFab);
+        },
+        refresh: renderAll,
+    };
+}

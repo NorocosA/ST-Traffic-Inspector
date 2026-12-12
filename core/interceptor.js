@@ -1,0 +1,497 @@
+/**
+ * 零冲突旁路 fetch 拦截与内存环形记录器。
+ *
+ * 兼容性设计要点：
+ * 1. manifest.json 中 loading_order = 1，安装在 window.fetch 链最底层（紧贴原生 fetch），
+ *    位于 shujuku (loading_order=200) 和酒馆助手等脚本之下：
+ *    - shujuku 零层接管取消的宿主原请求不会误进入记录；
+ *    - shujuku 的 pristineFetch_ACU 只剥离自身标记，会完整经过本拦截器；
+ *    - 酒馆助手/预设脚本改写后的最终请求体会被 100% 真实记录。
+ * 2. 透传 (input, init) 原对象，不改写 headers/body，不剥离 Symbol 标记（完整保留
+ *    Symbol.for('acu.internal-generation-fetch') 等），不吞掉 AbortError。
+ * 3. 对 Response 仅使用 response.clone() 异步旁路读取，绝不阻塞或消耗调用方的响应流。
+ */
+
+import { classifyRequest, matchAiEndpoint } from './classify.js';
+import { createSseAccumulator, extractRequestInput, parseJsonResponse, splitInlineThinkBlocks } from './parser.js';
+import { redactText, redactUrl, sanitizeHeaders, sanitizePayload } from './redact.js';
+
+export const INSPECTOR_MARKER = Symbol.for('norocos.st-traffic-inspector.fetch-wrapper');
+
+/**
+ * 读取 fetch 参数中的请求体字符串（尽量同步读取，不破坏原 Request）。
+ * @param {RequestInfo | URL} input
+ * @param {RequestInit | undefined} init
+ * @returns {Promise<string>}
+ */
+async function readRequestBodyText(input, init) {
+    try {
+        if (init && init.body !== undefined && init.body !== null) {
+            if (typeof init.body === 'string') return init.body;
+            if (init.body instanceof URLSearchParams) return init.body.toString();
+            if (typeof Response !== 'undefined') {
+                return await new Response(init.body).text();
+            }
+            return '';
+        }
+        if (input && typeof input === 'object' && typeof input.clone === 'function') {
+            return await input.clone().text();
+        }
+    } catch {
+        // 忽略不可读的特殊 body
+    }
+    return '';
+}
+
+/**
+ * 创建请求记录仓库与旁路拦截控制器。
+ * @param {{
+ *   maxRecords?: number,
+ *   enabled?: boolean,
+ *   hideExternalHostOnExport?: boolean,
+ * }} [initialOptions]
+ */
+export function createTrafficStore(initialOptions = {}) {
+    let enabled = initialOptions.enabled ?? true;
+    let maxRecords = initialOptions.maxRecords ?? 50;
+    let hideExternalHostOnExport = initialOptions.hideExternalHostOnExport ?? true;
+    let seq = 0;
+
+    /** @type {Array<any>} */
+    const records = [];
+    /** @type {Set<() => void>} */
+    const listeners = new Set();
+
+    const notify = () => {
+        for (const fn of listeners) {
+            try { fn(); } catch (err) { console.error('[ST-Traffic-Inspector] listener error:', err); }
+        }
+    };
+
+    const addRecord = (rec) => {
+        records.unshift(rec);
+        while (records.length > maxRecords) {
+            records.pop();
+        }
+        notify();
+    };
+
+    const updateRecord = (rec, patch) => {
+        Object.assign(rec, patch);
+        notify();
+    };
+
+    /**
+     * 旁路消费克隆响应，绝不抛出未捕获异常。
+     * @param {any} rec
+     * @param {Response} clonedResp
+     */
+    async function consumeClonedResponse(rec, clonedResp) {
+        const contentType = String(clonedResp.headers?.get?.('content-type') || '');
+        const isSse = /text\/event-stream/i.test(contentType) || (rec.stream && clonedResp.ok && !/application\/json/i.test(contentType));
+
+        try {
+            if (isSse && clonedResp.body && typeof clonedResp.body.getReader === 'function') {
+                const reader = clonedResp.body.getReader();
+                const decoder = new TextDecoder();
+                const acc = createSseAccumulator();
+                let rawSample = '';
+                const MAX_RAW_SSE_CHARS = 120000;
+                let lastNotify = 0;
+
+                for (; ;) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    const textChunk = decoder.decode(value, { stream: true });
+                    acc.pushText(textChunk);
+                    if (rawSample.length < MAX_RAW_SSE_CHARS) {
+                        rawSample += textChunk.slice(0, MAX_RAW_SSE_CHARS - rawSample.length);
+                    }
+                    const now = Date.now();
+                    if (now - lastNotify > 250) {
+                        lastNotify = now;
+                        const snap = acc.peek();
+                        updateRecord(rec, {
+                            durationMs: now - rec.startedAt,
+                            rawReply: redactText(snap.rawText),
+                            reasoning: redactText(snap.reasoning),
+                            sseChunkCount: snap.chunkCount,
+                        });
+                    }
+                }
+                const tail = decoder.decode();
+                if (tail) acc.pushText(tail);
+
+                const final = acc.finish();
+                const split = splitInlineThinkBlocks(final.rawText, final.reasoning);
+                const finishedAt = Date.now();
+
+                updateRecord(rec, {
+                    status: clonedResp.ok && !final.errorMessage ? 'success' : 'error',
+                    httpStatus: clonedResp.status,
+                    httpStatusText: clonedResp.statusText || '',
+                    finishedAt,
+                    durationMs: finishedAt - rec.startedAt,
+                    responseContentType: contentType,
+                    rawReply: redactText(final.rawText),
+                    cleanReply: redactText(split.contentWithoutThink),
+                    reasoning: redactText(split.reasoning),
+                    toolCalls: sanitizePayload(final.toolCalls),
+                    usage: final.usage,
+                    finishReason: final.finishReason,
+                    errorMessage: redactText(final.errorMessage || (!clonedResp.ok ? `HTTP ${clonedResp.status} ${clonedResp.statusText}` : '')),
+                    rawResponsePreview: redactText(rawSample),
+                    sseChunkCount: final.chunkCount,
+                });
+                return;
+            }
+
+            // 非流式响应（或错误响应）
+            const text = await clonedResp.text();
+            const finishedAt = Date.now();
+            let parsedJson = null;
+            try {
+                parsedJson = text ? JSON.parse(text) : null;
+            } catch {
+                parsedJson = null;
+            }
+
+            if (parsedJson && typeof parsedJson === 'object') {
+                const parsed = parseJsonResponse(parsedJson);
+                const split = splitInlineThinkBlocks(parsed.rawText, parsed.reasoning);
+                updateRecord(rec, {
+                    status: clonedResp.ok && !parsed.errorMessage ? 'success' : 'error',
+                    httpStatus: clonedResp.status,
+                    httpStatusText: clonedResp.statusText || '',
+                    finishedAt,
+                    durationMs: finishedAt - rec.startedAt,
+                    responseContentType: contentType,
+                    rawReply: redactText(parsed.rawText),
+                    cleanReply: redactText(split.contentWithoutThink),
+                    reasoning: redactText(split.reasoning),
+                    toolCalls: sanitizePayload(parsed.toolCalls),
+                    usage: parsed.usage,
+                    finishReason: parsed.finishReason,
+                    errorMessage: redactText(parsed.errorMessage || (!clonedResp.ok ? `HTTP ${clonedResp.status} ${clonedResp.statusText}` : '')),
+                    rawResponsePreview: JSON.stringify(sanitizePayload(parsedJson), null, 2),
+                });
+            } else {
+                const safeText = redactText(text);
+                updateRecord(rec, {
+                    status: clonedResp.ok ? 'success' : 'error',
+                    httpStatus: clonedResp.status,
+                    httpStatusText: clonedResp.statusText || '',
+                    finishedAt,
+                    durationMs: finishedAt - rec.startedAt,
+                    responseContentType: contentType,
+                    rawReply: clonedResp.ok ? safeText : '',
+                    cleanReply: clonedResp.ok ? safeText : '',
+                    reasoning: '',
+                    toolCalls: [],
+                    usage: null,
+                    finishReason: '',
+                    errorMessage: clonedResp.ok ? '' : (safeText || `HTTP ${clonedResp.status} ${clonedResp.statusText}`),
+                    rawResponsePreview: safeText,
+                });
+            }
+        } catch (err) {
+            const finishedAt = Date.now();
+            updateRecord(rec, {
+                status: 'error',
+                finishedAt,
+                durationMs: finishedAt - rec.startedAt,
+                errorMessage: redactText(`旁路读取响应异常: ${err instanceof Error ? err.message : String(err)}`),
+            });
+        }
+    }
+
+    /**
+     * 在目标 window / globalThis 上安装旁路 fetch 拦截器（幂等）。
+     * @param {typeof globalThis} [targetHost]
+     * @returns {() => void}
+     */
+    function install(targetHost = globalThis) {
+        const currentFetch = targetHost.fetch;
+        if (typeof currentFetch !== 'function') {
+            throw new Error('fetch 不可用，无法安装请求透视镜');
+        }
+        if (currentFetch[INSPECTOR_MARKER]) {
+            return () => {};
+        }
+
+        const originalFetch = currentFetch;
+        let disposed = false;
+
+        const wrappedFetch = function (input, init) {
+            const receiver = this || targetHost;
+            if (disposed || !enabled) {
+                return originalFetch.call(receiver, input, init);
+            }
+
+            let rawUrl = '';
+            let method = 'GET';
+            try {
+                if (typeof input === 'string') rawUrl = input;
+                else if (input instanceof URL) rawUrl = input.href;
+                else if (input && typeof input === 'object' && 'url' in input) rawUrl = String(input.url);
+                method = String(init?.method ?? (input && typeof input === 'object' ? input.method : undefined) ?? 'GET').toUpperCase();
+            } catch {
+                return originalFetch.call(receiver, input, init);
+            }
+
+            const matched = matchAiEndpoint(rawUrl, method);
+            if (!matched.capture) {
+                return originalFetch.call(receiver, input, init);
+            }
+
+            const startedAt = Date.now();
+            const stack = (new Error().stack || '')
+                .split('\n')
+                .slice(1, 12)
+                .map(s => s.trim())
+                .filter(Boolean);
+
+            const reqHeaders = sanitizeHeaders(
+                init?.headers !== undefined
+                    ? init.headers
+                    : (input && typeof input === 'object' ? input.headers : undefined),
+            );
+
+            // 在透传前克隆 body 读取任务（绝不修改原 input/init）
+            const bodyReadPromise = readRequestBodyText(input, init);
+
+            const rec = {
+                id: ++seq,
+                startedAt,
+                finishedAt: null,
+                durationMs: 0,
+                status: 'pending',
+                httpStatus: null,
+                httpStatusText: '',
+                method,
+                url: redactUrl(rawUrl, { hideExternalHost: false }),
+                safeExportUrl: redactUrl(rawUrl, { hideExternalHost: true }),
+                transport: matched.transport,
+                kind: matched.kind,
+                sourceId: 'main',
+                sourceLabel: '识别中',
+                taskLabel: '请求中',
+                badgeClass: 'stti-badge-main',
+                model: '',
+                stream: false,
+                requestHeaders: reqHeaders,
+                requestParams: {},
+                messages: [],
+                tools: [],
+                totalInputChars: 0,
+                rawRequestBody: null,
+                rawReply: '',
+                cleanReply: '',
+                reasoning: '',
+                toolCalls: [],
+                usage: null,
+                finishReason: '',
+                errorMessage: '',
+                rawResponsePreview: '',
+                responseContentType: '',
+                sseChunkCount: 0,
+                callerStack: stack,
+            };
+
+            addRecord(rec);
+
+            bodyReadPromise.then((bodyText) => {
+                if (!bodyText) return;
+                let parsed = null;
+                try {
+                    parsed = JSON.parse(bodyText);
+                } catch {
+                    parsed = null;
+                }
+                const sanitized = parsed ? sanitizePayload(parsed) : null;
+                const info = extractRequestInput(sanitized);
+                const cls = classifyRequest({
+                    url: rawUrl,
+                    kind: matched.kind,
+                    transport: matched.transport,
+                    payload: sanitized,
+                    init,
+                    stack,
+                });
+                updateRecord(rec, {
+                    ...cls,
+                    model: info.model,
+                    stream: info.stream,
+                    messages: info.messages,
+                    tools: info.tools,
+                    requestParams: info.params,
+                    totalInputChars: info.totalInputChars,
+                    rawRequestBody: sanitized ?? redactText(bodyText),
+                });
+            }).catch(() => {});
+
+            let fetchPromise;
+            try {
+                fetchPromise = originalFetch.call(receiver, input, init);
+            } catch (syncErr) {
+                const finishedAt = Date.now();
+                updateRecord(rec, {
+                    status: 'error',
+                    finishedAt,
+                    durationMs: finishedAt - startedAt,
+                    errorMessage: redactText(syncErr instanceof Error ? syncErr.message : String(syncErr)),
+                });
+                throw syncErr;
+            }
+
+            return fetchPromise.then(
+                (response) => {
+                    try {
+                        if (response && typeof response.clone === 'function') {
+                            const cloned = response.clone();
+                            void consumeClonedResponse(rec, cloned);
+                        }
+                    } catch (cloneErr) {
+                        console.warn('[ST-Traffic-Inspector] clone response failed:', cloneErr);
+                    }
+                    return response;
+                },
+                (err) => {
+                    const finishedAt = Date.now();
+                    const isAbort = err?.name === 'AbortError' || err?.code === 'ACU_HOST_GENERATION_INTERCEPTED';
+                    updateRecord(rec, {
+                        status: isAbort ? 'aborted' : 'error',
+                        finishedAt,
+                        durationMs: finishedAt - startedAt,
+                        errorMessage: redactText(err instanceof Error ? `${err.name}: ${err.message}` : String(err)),
+                    });
+                    throw err;
+                },
+            );
+        };
+
+        Object.defineProperty(wrappedFetch, INSPECTOR_MARKER, {
+            value: { original: originalFetch },
+            enumerable: false,
+        });
+
+        targetHost.fetch = wrappedFetch;
+
+        return () => {
+            disposed = true;
+            if (targetHost.fetch === wrappedFetch) {
+                targetHost.fetch = originalFetch;
+            }
+        };
+    }
+
+    /**
+     * 导出脱敏后的完整 JSON 数据（可选隐藏外部反代域名）。
+     * @param {Array<any>} [subset]
+     * @param {{ hideExternalHost?: boolean }} [opts]
+     */
+    function buildSafeExportJson(subset = records, opts = {}) {
+        const hideHost = opts.hideExternalHost ?? hideExternalHostOnExport;
+        const safeItems = subset.map(r => ({
+            id: r.id,
+            time: new Date(r.startedAt).toISOString(),
+            durationMs: r.durationMs,
+            status: r.status,
+            httpStatus: r.httpStatus,
+            transport: r.transport,
+            source: r.sourceLabel,
+            task: r.taskLabel,
+            model: r.model,
+            stream: r.stream,
+            url: hideHost ? r.safeExportUrl : r.url,
+            usage: r.usage,
+            finishReason: r.finishReason,
+            totalInputChars: r.totalInputChars,
+            requestParams: sanitizePayload(r.requestParams, { hideExternalHost: hideHost }),
+            requestHeaders: r.requestHeaders,
+            messages: r.messages,
+            tools: r.tools,
+            reasoning: r.reasoning,
+            rawReply: r.rawReply,
+            toolCalls: r.toolCalls,
+            errorMessage: r.errorMessage,
+            callerStack: r.callerStack,
+        }));
+        return JSON.stringify({
+            exportedAt: new Date().toISOString(),
+            exporter: 'ST-Traffic-Inspector (NorocosA)',
+            redacted: true,
+            count: safeItems.length,
+            records: safeItems,
+        }, null, 2);
+    }
+
+    /**
+     * 导出人类可读的脱敏 Markdown 排查报告。
+     * @param {Array<any>} [subset]
+     * @param {{ hideExternalHost?: boolean }} [opts]
+     */
+    function buildSafeExportMarkdown(subset = records, opts = {}) {
+        const hideHost = opts.hideExternalHost ?? hideExternalHostOnExport;
+        const lines = [
+            `# SillyTavern 请求透视镜脱敏报告`,
+            `- 导出时间：${new Date().toLocaleString()}`,
+            `- 记录总数：${subset.length} 条（已自动脱敏 API Key / Token / 密码）`,
+            '',
+        ];
+
+        for (const r of subset) {
+            const u = r.usage
+                ? `输入 ${r.usage.promptTokens ?? '?'} / 输出 ${r.usage.completionTokens ?? '?'}`
+                : `输入约 ${r.totalInputChars} 字符 / 输出 ${r.rawReply.length} 字符`;
+            lines.push(`## #${r.id} [${r.sourceLabel} · ${r.taskLabel}] ${r.model || '(未指定模型)'}`);
+            lines.push(`- 时间：${new Date(r.startedAt).toLocaleTimeString()} | 耗时：${(r.durationMs / 1000).toFixed(2)}s | 状态：${r.status} (${r.httpStatus ?? '-'})`);
+            lines.push(`- 通道：${r.transport} | 流式：${r.stream ? '是' : '否'} | 地址：\`${hideHost ? r.safeExportUrl : r.url}\``);
+            lines.push(`- 规模：${u}`);
+            if (r.errorMessage) {
+                lines.push('', '### 报错信息', '```text', r.errorMessage, '```');
+            }
+            if (r.reasoning) {
+                lines.push('', '### 思考过程 (Reasoning / Think)', '```text', r.reasoning, '```');
+            }
+            if (r.rawReply) {
+                lines.push('', '### 原始未美化回复', '```text', r.rawReply, '```');
+            }
+            if (r.toolCalls?.length) {
+                lines.push('', '### 工具调用 (Tool Calls)', '```json', JSON.stringify(r.toolCalls, null, 2), '```');
+            }
+            lines.push('', `### 完整输入消息 (${r.messages.length} 条)`);
+            for (const m of r.messages) {
+                lines.push(`#### [${m.index}] ${m.role}${m.name ? ` (${m.name})` : ''} — ${m.chars} 字符`);
+                lines.push('```text', m.content, '```');
+                if (m.toolCalls?.length) {
+                    lines.push('```json', JSON.stringify(m.toolCalls, null, 2), '```');
+                }
+            }
+            lines.push('', '---', '');
+        }
+        return lines.join('\n');
+    }
+
+    return {
+        install,
+        getRecords: () => records,
+        clear: () => { records.length = 0; notify(); },
+        subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+        isEnabled: () => enabled,
+        setEnabled: (v) => { enabled = Boolean(v); notify(); },
+        getMaxRecords: () => maxRecords,
+        setMaxRecords: (n) => {
+            const parsed = Number(n);
+            if (Number.isFinite(parsed) && parsed >= 5 && parsed <= 500) {
+                maxRecords = Math.floor(parsed);
+                while (records.length > maxRecords) records.pop();
+                notify();
+            }
+        },
+        getHideExternalHostOnExport: () => hideExternalHostOnExport,
+        setHideExternalHostOnExport: (v) => { hideExternalHostOnExport = Boolean(v); notify(); },
+        buildSafeExportJson,
+        buildSafeExportMarkdown,
+    };
+}

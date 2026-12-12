@@ -1,0 +1,12 @@
+{
+    "display_name": "请求透视镜 (Traffic Inspector)",
+    "loading_order": 1,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "NorocosA",
+    "version": "1.0.0",
+    "homePage": "https://github.com/NorocosA/ST-Traffic-Inspector",
+    "auto_update": false
+}
