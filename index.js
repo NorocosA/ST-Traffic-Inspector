@@ -119,21 +119,23 @@ function injectSettingsPanel(openFn) {
                 <b>请求透视镜 (Traffic Inspector)</b>
                 <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
             </div>
-            <div class="inline-drawer-content stti-settings-content">
-                <label class="checkbox_label">
-                    <input type="checkbox" id="stti-opt-enabled" ${cur.enabled ? 'checked' : ''} />
-                    <span>开启旁路抓包（自动脱敏 API Key，兼容柏宝书与龙血数据库）</span>
-                </label>
-                <label class="checkbox_label">
-                    <input type="checkbox" id="stti-opt-fab" ${cur.showFab ? 'checked' : ''} />
-                    <span>显示页面右下角悬浮入口按钮</span>
-                </label>
-                <div class="stti-setting-row">
-                    <label for="stti-opt-max">内存中最多保留条数：</label>
-                    <input type="number" id="stti-opt-max" class="text_pole" min="5" max="500" value="${cur.maxRecords}" style="width:90px;" />
-                </div>
-                <div class="stti-setting-row">
-                    <button type="button" id="stti-opt-open" class="menu_button">打开请求透视镜面板</button>
+            <div class="inline-drawer-content">
+                <div class="stti-settings-body">
+                    <label class="checkbox_label">
+                        <input type="checkbox" id="stti-opt-enabled" ${cur.enabled ? 'checked' : ''} />
+                        <span>开启旁路抓包（自动脱敏 API Key，兼容柏宝书与龙血数据库）</span>
+                    </label>
+                    <label class="checkbox_label">
+                        <input type="checkbox" id="stti-opt-fab" ${cur.showFab ? 'checked' : ''} />
+                        <span>显示页面右下角悬浮入口按钮</span>
+                    </label>
+                    <div class="stti-setting-row">
+                        <label for="stti-opt-max">内存中最多保留条数：</label>
+                        <input type="number" id="stti-opt-max" class="text_pole" min="5" max="500" value="${cur.maxRecords}" style="width:90px;" />
+                    </div>
+                    <div class="stti-setting-row">
+                        <button type="button" id="stti-opt-open" class="menu_button">打开请求透视镜面板</button>
+                    </div>
                 </div>
             </div>
         `;

@@ -400,6 +400,10 @@
     gap: 10px;
 }
 
+.stti-detail-scroll > * {
+    flex-shrink: 0;
+}
+
 .stti-card, .stti-msg-card {
     background: #162033;
     border: 1px solid rgba(148, 163, 184, 0.16);
@@ -587,12 +591,12 @@
     font-size: 13px;
 }
 
-/* 扩展设置面板微调 */
-.stti-settings-content {
+/* 扩展设置面板微调（不覆盖 .inline-drawer-content 的 display 以保留酒馆原生折叠动画） */
+.stti-settings-body {
     display: flex;
     flex-direction: column;
     gap: 8px;
-    padding-top: 6px;
+    padding: 6px 0 10px;
 }
 
 .stti-setting-row {
