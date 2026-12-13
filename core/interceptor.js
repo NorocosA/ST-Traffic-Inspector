@@ -83,17 +83,19 @@ export function createTrafficStore(initialOptions = {}) {
      * 旁路消费克隆响应，绝不抛出未捕获异常。
      * @param {any} rec
      * @param {Response} clonedResp
+     * @param {AbortSignal | null} [requestSignal]
      */
-    async function consumeClonedResponse(rec, clonedResp) {
+    async function consumeClonedResponse(rec, clonedResp, requestSignal = null) {
         const contentType = String(clonedResp.headers?.get?.('content-type') || '');
         const isSse = /text\/event-stream/i.test(contentType) || (rec.stream && clonedResp.ok && !/application\/json/i.test(contentType));
+        let sseAcc = null;
+        let sseRawSample = '';
 
         try {
             if (isSse && clonedResp.body && typeof clonedResp.body.getReader === 'function') {
                 const reader = clonedResp.body.getReader();
                 const decoder = new TextDecoder();
-                const acc = createSseAccumulator();
-                let rawSample = '';
+                sseAcc = createSseAccumulator();
                 const MAX_RAW_SSE_CHARS = 120000;
                 let lastNotify = 0;
 
@@ -101,14 +103,14 @@ export function createTrafficStore(initialOptions = {}) {
                     const { done, value } = await reader.read();
                     if (done) break;
                     const textChunk = decoder.decode(value, { stream: true });
-                    acc.pushText(textChunk);
-                    if (rawSample.length < MAX_RAW_SSE_CHARS) {
-                        rawSample += textChunk.slice(0, MAX_RAW_SSE_CHARS - rawSample.length);
+                    sseAcc.pushText(textChunk);
+                    if (sseRawSample.length < MAX_RAW_SSE_CHARS) {
+                        sseRawSample += textChunk.slice(0, MAX_RAW_SSE_CHARS - sseRawSample.length);
                     }
                     const now = Date.now();
                     if (now - lastNotify > 250) {
                         lastNotify = now;
-                        const snap = acc.peek();
+                        const snap = sseAcc.peek();
                         updateRecord(rec, {
                             durationMs: now - rec.startedAt,
                             rawReply: redactText(snap.rawText),
@@ -118,9 +120,9 @@ export function createTrafficStore(initialOptions = {}) {
                     }
                 }
                 const tail = decoder.decode();
-                if (tail) acc.pushText(tail);
+                if (tail) sseAcc.pushText(tail);
 
-                const final = acc.finish();
+                const final = sseAcc.finish();
                 const split = splitInlineThinkBlocks(final.rawText, final.reasoning);
                 const finishedAt = Date.now();
 
@@ -138,7 +140,7 @@ export function createTrafficStore(initialOptions = {}) {
                     usage: final.usage,
                     finishReason: final.finishReason,
                     errorMessage: redactText(final.errorMessage || (!clonedResp.ok ? `HTTP ${clonedResp.status} ${clonedResp.statusText}` : '')),
-                    rawResponsePreview: redactText(rawSample),
+                    rawResponsePreview: redactText(sseRawSample),
                     sseChunkCount: final.chunkCount,
                 });
                 return;
@@ -194,11 +196,36 @@ export function createTrafficStore(initialOptions = {}) {
             }
         } catch (err) {
             const finishedAt = Date.now();
+            const errMsg = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+            const isAbort = Boolean(
+                err?.name === 'AbortError' ||
+                requestSignal?.aborted ||
+                /\babort(ed)?\b/i.test(errMsg),
+            );
+            const partialPatch = {};
+            if (sseAcc) {
+                const partial = sseAcc.finish();
+                const split = splitInlineThinkBlocks(partial.rawText, partial.reasoning);
+                Object.assign(partialPatch, {
+                    rawReply: redactText(partial.rawText),
+                    cleanReply: redactText(split.contentWithoutThink),
+                    reasoning: redactText(split.reasoning),
+                    toolCalls: sanitizePayload(partial.toolCalls),
+                    usage: partial.usage,
+                    finishReason: partial.finishReason,
+                    rawResponsePreview: redactText(sseRawSample),
+                    sseChunkCount: partial.chunkCount,
+                });
+            }
             updateRecord(rec, {
-                status: 'error',
+                ...partialPatch,
+                status: isAbort ? 'aborted' : 'error',
+                httpStatus: clonedResp.status,
+                httpStatusText: clonedResp.statusText || '',
+                responseContentType: contentType,
                 finishedAt,
                 durationMs: finishedAt - rec.startedAt,
-                errorMessage: redactText(`旁路读取响应异常: ${err instanceof Error ? err.message : String(err)}`),
+                errorMessage: redactText(isAbort ? errMsg : `旁路读取响应异常: ${errMsg}`),
             });
         }
     }
@@ -348,12 +375,14 @@ export function createTrafficStore(initialOptions = {}) {
                 throw syncErr;
             }
 
+            const requestSignal = init?.signal ?? (input && typeof input === 'object' ? input.signal : null);
+
             return fetchPromise.then(
                 (response) => {
                     try {
                         if (response && typeof response.clone === 'function') {
                             const cloned = response.clone();
-                            void consumeClonedResponse(rec, cloned);
+                            void consumeClonedResponse(rec, cloned, requestSignal);
                         }
                     } catch (cloneErr) {
                         console.warn('[ST-Traffic-Inspector] clone response failed:', cloneErr);

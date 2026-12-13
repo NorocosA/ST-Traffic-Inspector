@@ -481,3 +481,48 @@ test('parser: 准确检测酒馆后端二次转换提示并提取 custom_include
         custom_prompt_post_processing: 'merge',
     }, 'direct-external'), []);
 });
+
+test('interceptor: 流式读流中途被用户 Abort 中止时统一标为 aborted 并保留已收到的正文', async () => {
+    const controller = new AbortController();
+    const encoder = new TextEncoder();
+    const mockHost = {
+        location: { href: 'http://127.0.0.1:8000/', origin: 'http://127.0.0.1:8000' },
+        fetch: async (_input, init) => {
+            const stream = new ReadableStream({
+                start(ctrl) {
+                    ctrl.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"中止前已收到的正文"}}]}\n\n'));
+                    init.signal.addEventListener('abort', () => {
+                        const abortErr = new Error('The user aborted a request.');
+                        abortErr.name = 'AbortError';
+                        ctrl.error(abortErr);
+                    }, { once: true });
+                },
+            });
+            return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+        },
+    };
+
+    const store = createTrafficStore({ maxRecords: 10 });
+    store.install(mockHost);
+
+    const resp = await mockHost.fetch('/api/backends/chat-completions/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'pg-gemini-3.5-flash-lite', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+        signal: controller.signal,
+    });
+
+    // 模拟调用方读到第一段后用户点击停止按钮触发 abort
+    const reader = resp.body.getReader();
+    await reader.read();
+    controller.abort();
+    await reader.read().catch(() => {});
+    await new Promise(r => setTimeout(r, 30));
+
+    const rec = store.getRecords()[0];
+    assert.equal(rec.status, 'aborted');
+    assert.equal(rec.httpStatus, 200);
+    assert.equal(rec.rawReply, '中止前已收到的正文');
+    assert.ok(rec.rawResponsePreview.includes('中止前已收到的正文'));
+    assert.ok(!rec.errorMessage.includes('旁路读取响应异常'));
+});
