@@ -213,6 +213,8 @@ function resolveOriginatorFromStack(stack) {
     const isMainChatHostFlow = hasMainStreamingFrame || (hasMainFinishFrame && !isQuietHostFlow);
 
     const WRAPPER_ONLY = new Set(['st-traffic-inspector', 'js-slash-runner']);
+    const isTransparentWrapperExt = (lowerName) =>
+        WRAPPER_ONLY.has(lowerName) || /^(?:st-|sillytavern-)?spreset(?:[-_].*)?$/i.test(lowerName);
     let deepestThirdParty = '';
     let isBaiBaiOrigin = false;
     let isAcuOrigin = false;
@@ -225,7 +227,7 @@ function resolveOriginatorFromStack(stack) {
         if (!m) continue;
         const name = decodeURIComponent(m[1]);
         const lower = name.toLowerCase();
-        if (WRAPPER_ONLY.has(lower)) continue;
+        if (isTransparentWrapperExt(lower)) continue;
 
         if (/st-baibai-book/i.test(lower)) {
             isBaiBaiOrigin = true;

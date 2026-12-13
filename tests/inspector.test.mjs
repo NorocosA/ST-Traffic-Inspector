@@ -116,6 +116,22 @@ test('parser: Chat Completions / Messages / Responses / Gemini 多协议流式�
     const split = splitInlineThinkBlocks('<think_nya>小猫思考</think_nya><game>正文内容</game>');
     assert.equal(split.reasoning, '小猫思考');
     assert.equal(split.contentWithoutThink, '<game>正文内容</game>');
+
+    // 5. 流式 delta.tool_calls 缺省 index + 重复完整 function.name 容错 & peek() 实时预览（兼容 Meowssiah / soliumbra_reply）
+    const toolSse = createSseAccumulator();
+    toolSse.pushText(
+        'data: {"choices":[{"delta":{"tool_calls":[{"id":"call_meow_1","type":"function","function":{"name":"soliumbra_reply","arguments":"{\\"think_nya\\":\\"第一段"}}]}}]}\n\n' +
+        'data: {"choices":[{"delta":{"tool_calls":[{"id":"call_meow_1","function":{"name":"soliumbra_reply","arguments":"\\\\n第二段"}}]}}]}\n\n' +
+        'data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"\\"}"}}]},"finish_reason":"tool_calls"}]}\n\n',
+    );
+    const liveSnap = toolSse.peek();
+    assert.equal(liveSnap.toolCalls.length, 1);
+    assert.equal(liveSnap.toolCalls[0].function.name, 'soliumbra_reply');
+    assert.equal(liveSnap.toolCalls[0].function.arguments, '{"think_nya":"第一段\\n第二段"}');
+    const toolRes = toolSse.finish();
+    assert.equal(toolRes.toolCalls.length, 1);
+    assert.equal(toolRes.toolCalls[0].function.name, 'soliumbra_reply');
+    assert.deepEqual(JSON.parse(toolRes.toolCalls[0].function.arguments), { think_nya: '第一段\n第二段' });
 });
 
 test('parser: 超长 12 万字大卡输入完整保留，不发生任何截断或 [Object] 折叠', () => {
@@ -538,6 +554,47 @@ test('classify & match: 正确匹配各类端点与忽略无关请求', () => {
     });
     assert.equal(quietExtViaGenerateQuietPrompt.sourceId, 'other-ext');
     assert.equal(quietExtViaGenerateQuietPrompt.sourceLabel, 'random-event-director');
+
+    // 回归测试 15：第三方插件非流式请求穿透 SPreset 包装层，应准确归为发起插件而非 SPreset
+    const extThroughSPreset = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: { model: 'demo', stream: false, messages: [{ role: 'user', content: '后台分析' }] },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:265:28)',
+            'at spresetFetch (http://127.0.0.1:8000/scripts/extensions/third-party/SPreset/dist/index.js:12:34)',
+            'at runEvent (http://127.0.0.1:8000/scripts/extensions/third-party/random-event-director/index.js:55:9)',
+        ],
+    });
+    assert.equal(extThroughSPreset.sourceId, 'other-ext');
+    assert.equal(extThroughSPreset.sourceLabel, 'random-event-director');
+
+    // 回归测试 16：Meowssiah 主对话穿透 SPreset 包装层（含 soliumbra_reply 工具），准确归为主对话 (含 2 个工具)
+    const meowssiahMainThroughSPreset = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            model: 'pg-gemini-4-hydrogen',
+            stream: true,
+            tools: [
+                { type: 'function', function: { name: 'soliumbra_reply' } },
+                { type: 'function', function: { name: 'context' } },
+            ],
+            messages: [{ role: 'user', content: '继续' }],
+        },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:265:28)',
+            'at spresetFetch (http://127.0.0.1:8000/scripts/extensions/third-party/SPreset/dist/index.js:12:34)',
+            'at sendOpenAIRequest (http://127.0.0.1:8000/scripts/openai.js:3149:28)',
+            'at async sendStreamingRequest (http://127.0.0.1:8000/script.js:6154:20)',
+        ],
+    });
+    assert.equal(meowssiahMainThroughSPreset.sourceId, 'main');
+    assert.equal(meowssiahMainThroughSPreset.taskLabel, '主对话 (含 2 个工具)');
 });
 
 test('parser: 准确检测酒馆后端二次转换提示并提取 custom_include_body / custom_exclude_body', () => {

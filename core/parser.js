@@ -496,7 +496,18 @@ export function createSseAccumulator() {
                 if (typeof delta.content === 'string') text += delta.content;
                 if (Array.isArray(delta.tool_calls)) {
                     for (const tc of delta.tool_calls) {
-                        const idx = typeof tc.index === 'number' ? tc.index : toolCallsByIndex.size;
+                        let idx;
+                        if (typeof tc.index === 'number') {
+                            idx = tc.index;
+                        } else if (tc.id) {
+                            const matched = [...toolCallsByIndex.entries()].find(([, v]) => v.id === tc.id);
+                            idx = matched ? matched[0] : toolCallsByIndex.size;
+                        } else if (!tc.function?.name && toolCallsByIndex.size > 0) {
+                            // 兼容部分反代续传 arguments 分片时省略 index 与 id
+                            idx = Math.max(...toolCallsByIndex.keys());
+                        } else {
+                            idx = toolCallsByIndex.size;
+                        }
                         const entry = toolCallsByIndex.get(idx) || {
                             id: '',
                             type: 'function',
@@ -504,7 +515,14 @@ export function createSseAccumulator() {
                         };
                         if (tc.id) entry.id = tc.id;
                         if (tc.type) entry.type = tc.type;
-                        if (tc.function?.name) entry.function.name += tc.function.name;
+                        if (tc.function?.name) {
+                            // 兼容部分反代每片重复携带完整 function.name 而非增量片段
+                            if (!entry.function.name) {
+                                entry.function.name = tc.function.name;
+                            } else if (entry.function.name !== tc.function.name) {
+                                entry.function.name += tc.function.name;
+                            }
+                        }
                         if (tc.function?.arguments) entry.function.arguments += tc.function.arguments;
                         toolCallsByIndex.set(idx, entry);
                     }
@@ -624,6 +642,17 @@ export function createSseAccumulator() {
         }
     };
 
+    const snapshotToolCalls = () => [...toolCallsByIndex.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([, v]) => ({
+            id: v.id,
+            type: v.type,
+            function: {
+                name: v.function?.name || '',
+                arguments: v.function?.arguments || '',
+            },
+        }));
+
     const finish = () => {
         if (buffer.trim()) {
             const line = buffer.trim();
@@ -650,9 +679,7 @@ export function createSseAccumulator() {
             buffer = '';
         }
 
-        const toolCalls = [...toolCallsByIndex.entries()]
-            .sort((a, b) => a[0] - b[0])
-            .map(([, v]) => v);
+        const toolCalls = snapshotToolCalls();
 
         return {
             rawText: text,
@@ -669,6 +696,7 @@ export function createSseAccumulator() {
     const peek = () => ({
         rawText: text,
         reasoning,
+        toolCalls: snapshotToolCalls(),
         chunkCount,
         sawDone,
         finishReason,

@@ -550,6 +550,20 @@
     font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
 }
 
+.stti-tool-field + .stti-tool-field {
+    border-top: 1px dashed rgba(148, 163, 184, 0.14);
+}
+
+.stti-tool-raw-details {
+    border-top: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.stti-tool-raw-details > summary {
+    cursor: pointer;
+    padding: 6px 12px;
+    user-select: none;
+}
+
 .stti-msg-title {
     display: flex;
     align-items: center;

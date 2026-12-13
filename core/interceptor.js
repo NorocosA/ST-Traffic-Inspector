@@ -142,6 +142,7 @@ export function createTrafficStore(initialOptions = {}) {
                             durationMs: now - rec.startedAt,
                             rawReply: redactText(snapNow.rawText),
                             reasoning: redactText(snapNow.reasoning),
+                            toolCalls: sanitizePayload(snapNow.toolCalls),
                             sseChunkCount: snapNow.chunkCount,
                         });
                     }

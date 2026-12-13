@@ -43,6 +43,48 @@ function prettyMaybeJson(str) {
     return str;
 }
 
+function getToolCallsCharCount(toolCalls) {
+    if (!Array.isArray(toolCalls) || toolCalls.length === 0) return 0;
+    let total = 0;
+    for (const tc of toolCalls) {
+        const args = tc?.function?.arguments ?? tc?.arguments;
+        if (typeof args === 'string') total += args.length;
+        else if (args && typeof args === 'object') total += JSON.stringify(args).length;
+    }
+    return total;
+}
+
+/**
+ * 若工具参数为含多行/长文本字段的 JSON 对象（如 soliumbra_reply 等工具回复预设），
+ * 拆出可读文本字段（保留真实换行）以便直接阅读，不再只能看转义后的 \n。
+ * @param {unknown} rawArgs
+ * @returns {Array<{ key: string, value: string }> | null}
+ */
+function extractReadableToolFields(rawArgs) {
+    let obj = null;
+    if (typeof rawArgs === 'string') {
+        const trimmed = rawArgs.trim();
+        if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
+        try {
+            obj = JSON.parse(trimmed);
+        } catch {
+            return null;
+        }
+    } else if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+        obj = rawArgs;
+    }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+
+    const entries = Object.entries(obj).filter(([, v]) => typeof v === 'string' && v.length > 0);
+    const hasRichText = entries.some(([, v]) => v.includes('\n') || v.length >= 60);
+    if (!hasRichText) return null;
+
+    return Object.entries(obj).map(([k, v]) => ({
+        key: k,
+        value: typeof v === 'string' ? v : JSON.stringify(v, null, 2),
+    }));
+}
+
 async function copyText(text, btn) {
     try {
         await navigator.clipboard.writeText(text);
@@ -290,7 +332,10 @@ export function createInspectorUI(store, options = {}) {
             if (filterSource === 'aux' && !['vector', 'other-ext'].includes(r.sourceId)) return false;
             if (filterSource === 'error' && r.status !== 'error') return false;
             if (kw) {
-                const hay = `${r.model} ${r.sourceLabel} ${r.taskLabel} ${r.errorMessage} ${r.rawReply.slice(0, 600)}`.toLowerCase();
+                const tcText = Array.isArray(r.toolCalls) && r.toolCalls.length > 0
+                    ? r.toolCalls.map(tc => `${tc?.function?.name || tc?.name || ''} ${String(tc?.function?.arguments ?? tc?.arguments ?? '').slice(0, 600)}`).join(' ')
+                    : '';
+                const hay = `${r.model} ${r.sourceLabel} ${r.taskLabel} ${r.errorMessage} ${r.rawReply.slice(0, 600)} ${tcText}`.toLowerCase();
                 if (!hay.includes(kw)) return false;
             }
             return true;
@@ -328,9 +373,10 @@ export function createInspectorUI(store, options = {}) {
                     : r.status === 'aborted'
                         ? '<span class="stti-status stti-st-abort">已中止</span>'
                         : `<span class="stti-status stti-st-err">失败 ${r.httpStatus || ''}</span>`;
+            const outChars = r.rawReply.length + getToolCallsCharCount(r.toolCalls);
             const usageStr = r.usage
                 ? `↑${(r.usage.promptTokens ?? 0).toLocaleString()} ↓${(r.usage.completionTokens ?? 0).toLocaleString()}`
-                : `入${formatChars(r.totalInputChars)} · 出${formatChars(r.rawReply.length)}`;
+                : `入${formatChars(r.totalInputChars)} · 出${formatChars(outChars)}`;
 
             return `
                 <div class="stti-item ${active}" data-id="${r.id}">
@@ -380,19 +426,38 @@ export function createInspectorUI(store, options = {}) {
         }
 
         if (r.toolCalls && r.toolCalls.length > 0) {
-            const toolsHtml = r.toolCalls.map((tc, i) => `
+            const toolsHtml = r.toolCalls.map((tc, i) => {
+                const rawArgs = tc?.function?.arguments ?? tc?.arguments ?? tc;
+                const readableFields = extractReadableToolFields(rawArgs);
+                const readableBlock = readableFields
+                    ? `<div class="stti-tool-readable">${readableFields.map(f => `
+                        <div class="stti-tool-field">
+                            <div class="stti-sub-label">${escapeHtml(f.key)} (${formatChars(f.value.length)})</div>
+                            <pre class="stti-pre">${escapeHtml(f.value)}</pre>
+                        </div>
+                    `).join('')}</div>
+                    <details class="stti-tool-raw-details">
+                        <summary class="stti-sub-label">查看原始 JSON 参数</summary>
+                        <pre class="stti-pre">${escapeHtml(prettyMaybeJson(rawArgs))}</pre>
+                    </details>`
+                    : `<pre class="stti-pre">${escapeHtml(prettyMaybeJson(rawArgs))}</pre>`;
+                return `
                 <div class="stti-tool-item">
                     <div class="stti-tool-head">
                         <span>#${i + 1} <strong>${escapeHtml(tc?.function?.name || tc?.name || 'unknown_tool')}</strong> ${tc?.id ? `<code>${escapeHtml(tc.id)}</code>` : ''}</span>
-                        <button type="button" class="stti-btn-mini" data-copy-tool-call="${i}">复制参数</button>
+                        <div class="stti-card-actions">
+                            ${readableFields ? `<button type="button" class="stti-btn-mini" data-copy-tool-readable="${i}">复制可读文本</button>` : ''}
+                            <button type="button" class="stti-btn-mini" data-copy-tool-call="${i}">复制 JSON</button>
+                        </div>
                     </div>
-                    <pre class="stti-pre">${escapeHtml(prettyMaybeJson(tc?.function?.arguments ?? tc?.arguments ?? tc))}</pre>
+                    ${readableBlock}
                 </div>
-            `).join('');
+            `;
+            }).join('');
             parts.push(`
                 <div class="stti-card stti-card-tools">
                     <div class="stti-card-head">
-                        <strong>工具调用 (Tool Calls · ${r.toolCalls.length} 个)</strong>
+                        <strong>工具调用 (Tool Calls · ${r.toolCalls.length} 个 · ${formatChars(getToolCallsCharCount(r.toolCalls))})</strong>
                     </div>
                     ${toolsHtml}
                 </div>
@@ -574,9 +639,10 @@ export function createInspectorUI(store, options = {}) {
             return;
         }
 
+        const outChars = r.rawReply.length + getToolCallsCharCount(r.toolCalls);
         const usageBadge = r.usage
             ? `Token: ↑${(r.usage.promptTokens ?? '?').toLocaleString()} / ↓${(r.usage.completionTokens ?? '?').toLocaleString()}${r.usage.reasoningTokens ? ` (思考 ${r.usage.reasoningTokens})` : ''}`
-            : `输入 ${formatChars(r.totalInputChars)} · 输出 ${formatChars(r.rawReply.length)}`;
+            : `输入 ${formatChars(r.totalInputChars)} · 输出 ${formatChars(outChars)}`;
 
         let tabContent = '';
         if (activeTab === 'reply') tabContent = renderReplyTab(r);
@@ -683,6 +749,16 @@ export function createInspectorUI(store, options = {}) {
             const idx = Number(target.dataset.copyMsg);
             const msg = currentRec.messages[idx];
             if (msg) copyText(msg.content, target);
+            return;
+        }
+
+        if (target.dataset.copyToolReadable !== undefined && currentRec) {
+            const idx = Number(target.dataset.copyToolReadable);
+            const tc = currentRec.toolCalls?.[idx];
+            const fields = tc ? extractReadableToolFields(tc?.function?.arguments ?? tc?.arguments ?? tc) : null;
+            if (fields) {
+                copyText(fields.map(f => `[${f.key}]\n${f.value}`).join('\n\n'), target);
+            }
             return;
         }
 
