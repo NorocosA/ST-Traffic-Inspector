@@ -689,6 +689,10 @@ export function createInspectorUI(store, options = {}) {
         if (layoutMode === 'portrait') {
             mobileView = 'list';
         }
+        // 打开时置于 body 末尾，确保在 z-index 同为 2147483647 时稳压第三方悬浮球/看板娘之上
+        if (overlay.parentNode === document.body && document.body.lastElementChild !== overlay) {
+            document.body.appendChild(overlay);
+        }
         overlay.classList.remove('stti-hidden');
         applyDynamicLayout();
         renderAll();
