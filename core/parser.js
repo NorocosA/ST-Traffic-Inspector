@@ -23,8 +23,19 @@ export function stringifyContent(content) {
                 if (!part || typeof part !== 'object') return String(part ?? '');
                 if (part.type === 'text' && typeof part.text === 'string') return part.text;
                 if (part.type === 'thinking' && typeof part.thinking === 'string') return `[thinking]\n${part.thinking}`;
-                if (part.type === 'image_url') return `[image_url: ${typeof part.image_url === 'string' ? part.image_url : part.image_url?.url || '(embedded)'}]`;
+                if (part.type === 'image_url') {
+                    const rawUrl = typeof part.image_url === 'string' ? part.image_url : part.image_url?.url || '(embedded)';
+                    if (typeof rawUrl === 'string' && /^data:/i.test(rawUrl) && rawUrl.length > 256) {
+                        const commaIdx = rawUrl.indexOf(',');
+                        const prefix = commaIdx > 0 && commaIdx < 80 ? rawUrl.slice(0, commaIdx + 1) : 'data:...';
+                        return `[image_url: ${prefix}... (已折叠 ${rawUrl.length} 字符)]`;
+                    }
+                    return `[image_url: ${rawUrl}]`;
+                }
                 if (part.type === 'image') return `[image: ${part.source?.media_type || 'embedded'}]`;
+                if (part.inline_data && typeof part.inline_data.data === 'string' && part.inline_data.data.length > 256) {
+                    return `[inline_data: ${part.inline_data.mime_type || 'binary'} (已折叠 ${part.inline_data.data.length} 字符)]`;
+                }
                 if (part.type === 'tool_use') return `[tool_use: ${part.name}]\n${JSON.stringify(part.input ?? {}, null, 2)}`;
                 if (part.type === 'tool_result') return `[tool_result: ${part.tool_use_id || ''}]\n${stringifyContent(part.content)}`;
                 if (typeof part.text === 'string') return part.thought ? `[thought]\n${part.text}` : part.text;

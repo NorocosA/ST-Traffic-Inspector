@@ -19,6 +19,29 @@ import { redactText, redactUrl, sanitizeHeaders, sanitizePayload } from './redac
 export const INSPECTOR_MARKER = Symbol.for('norocos.st-traffic-inspector.fetch-wrapper');
 
 /**
+ * 捕获更完整的 JS 调用栈（临时放宽 V8 默认 10 帧限制，避免多层插件包装 fetch 时把 openai.js / script.js 截断）。
+ * @param {number} [maxFrames]
+ * @returns {string[]}
+ */
+function captureCallerStack(maxFrames = 24) {
+    const prevLimit = Error.stackTraceLimit;
+    try {
+        if (typeof prevLimit === 'number' && prevLimit < maxFrames + 6) {
+            Error.stackTraceLimit = maxFrames + 6;
+        }
+        return (new Error().stack || '')
+            .split('\n')
+            .slice(2, maxFrames + 2)
+            .map(s => s.trim())
+            .filter(Boolean);
+    } finally {
+        if (Error.stackTraceLimit !== prevLimit) {
+            Error.stackTraceLimit = prevLimit;
+        }
+    }
+}
+
+/**
  * 读取 fetch 参数中的请求体字符串（尽量同步读取，不破坏原 Request）。
  * @param {RequestInfo | URL} input
  * @param {RequestInit | undefined} init
@@ -270,11 +293,7 @@ export function createTrafficStore(initialOptions = {}) {
             }
 
             const startedAt = Date.now();
-            const stack = (new Error().stack || '')
-                .split('\n')
-                .slice(1, 12)
-                .map(s => s.trim())
-                .filter(Boolean);
+            const stack = captureCallerStack(24);
 
             const reqHeaders = sanitizeHeaders(
                 init?.headers !== undefined

@@ -121,6 +121,15 @@ test('parser: 超长 12 万字大卡输入完整保留，不发生任何截断�
     assert.equal(info.messages[0].content.length, hugeContent.length);
     assert.equal(info.messages[1].toolCalls[0].function.arguments, '{"deep":{"nested":true}}');
     assert.ok(info.totalInputChars >= 120000);
+
+    // 内联 base64 图片自动折叠，不虚增数百万输入字数或卡死完整输入页签
+    const fakeBase64 = `data:image/png;base64,${'A'.repeat(60000)}`;
+    const imgInfo = extractRequestInput({
+        model: 'demo',
+        messages: [{ role: 'user', content: [{ type: 'text', text: '看图' }, { type: 'image_url', image_url: { url: fakeBase64 } }] }],
+    });
+    assert.ok(imgInfo.messages[0].content.includes('已折叠'));
+    assert.ok(imgInfo.totalInputChars < 200);
 });
 
 test('shujuku 兼容：loading_order 链底拦截 + 零层接管取消 + pristineFetch_ACU + 直连协议', async () => {
@@ -446,6 +455,79 @@ test('classify & match: 正确匹配各类端点与忽略无关请求', () => {
     });
     assert.equal(geminiProxyBaiBai.sourceId, 'baibai');
     assert.equal(geminiProxyBaiBai.taskLabel, '柏宝书-单楼摘要');
+
+    // 回归测试 11：预设/发送按钮扩展（如 wkwk-yushe）触发主对话 Generate -> sendStreamingRequest，必须归为主对话而非向量/其他
+    const mainTriggeredByPresetExt = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: { model: '假流式-pg-gemini-4-argon', stream: true, messages: [{ role: 'user', content: '继续' }] },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:265:28)',
+            'at sendOpenAIRequest (http://127.0.0.1:8000/scripts/openai.js:3149:28)',
+            'at async sendStreamingRequest (http://127.0.0.1:8000/script.js:6154:20)',
+            'at async finishGenerating (http://127.0.0.1:8000/script.js:5393:44)',
+            'at async Generate (http://127.0.0.1:8000/script.js:4290:10)',
+            'at async onPresetSend (http://127.0.0.1:8000/scripts/extensions/third-party/wkwk-yushe/index.js:88:12)',
+        ],
+    });
+    assert.equal(mainTriggeredByPresetExt.sourceId, 'main');
+    assert.equal(mainTriggeredByPresetExt.taskLabel, '主对话');
+
+    // 回归测试 12：预设扩展（如 wkwk-yushe）异步包装 window.fetch 导致调用栈断栈丢失 openai.js，流式正文仍应归为主对话
+    const mainStreamBrokenStackByPresetExt = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: { model: '假流式-pg-gemini-4-argon', stream: true, messages: [{ role: 'user', content: '继续' }] },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:265:28)',
+            'at window.fetch (http://127.0.0.1:8000/scripts/extensions/third-party/JS-Slash-Runner/dist/index.js:74:1)',
+            'at patchedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/wkwk-yushe/index.js:210:14)',
+        ],
+    });
+    assert.equal(mainStreamBrokenStackByPresetExt.sourceId, 'main');
+    assert.equal(mainStreamBrokenStackByPresetExt.taskLabel, '主对话');
+
+    // 回归测试 13：预设扩展触发的非流式主对话（finishGenerating 且无 generateQuietPrompt）也应归为主对话
+    const nonStreamMainByPresetExt = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: { model: 'demo', stream: false, messages: [{ role: 'user', content: '继续' }] },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:265:28)',
+            'at sendOpenAIRequest (http://127.0.0.1:8000/scripts/openai.js:3149:28)',
+            'at async sendGenerationRequest (http://127.0.0.1:8000/script.js:6118:16)',
+            'at async finishGenerating (http://127.0.0.1:8000/script.js:5430:20)',
+            'at async onPresetSend (http://127.0.0.1:8000/scripts/extensions/third-party/wkwk-yushe/index.js:88:12)',
+        ],
+    });
+    assert.equal(nonStreamMainByPresetExt.sourceId, 'main');
+    assert.equal(nonStreamMainByPresetExt.taskLabel, '主对话');
+
+    // 回归测试 14：第三方扩展通过 generateQuietPrompt 走 finishGenerating 的静默后台任务仍应准确归为该插件
+    const quietExtViaGenerateQuietPrompt = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: { model: 'demo', stream: false, messages: [{ role: 'user', content: '后台分析' }] },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:265:28)',
+            'at sendOpenAIRequest (http://127.0.0.1:8000/scripts/openai.js:3149:28)',
+            'at async sendGenerationRequest (http://127.0.0.1:8000/script.js:6118:16)',
+            'at async finishGenerating (http://127.0.0.1:8000/script.js:5430:20)',
+            'at async Generate (http://127.0.0.1:8000/script.js:4290:10)',
+            'at async generateQuietPrompt (http://127.0.0.1:8000/script.js:3108:22)',
+            'at async runEvent (http://127.0.0.1:8000/scripts/extensions/third-party/random-event-director/index.js:55:9)',
+        ],
+    });
+    assert.equal(quietExtViaGenerateQuietPrompt.sourceId, 'other-ext');
+    assert.equal(quietExtViaGenerateQuietPrompt.sourceLabel, 'random-event-director');
 });
 
 test('parser: 准确检测酒馆后端二次转换提示并提取 custom_include_body / custom_exclude_body', () => {

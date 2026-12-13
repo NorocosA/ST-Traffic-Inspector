@@ -165,15 +165,33 @@ function samplePayloadText(payload) {
 }
 
 /**
- * 从 JS 调用栈自底向上定位“真正发起请求”的扩展（排除顶部透明 fetch 包装帧）。
+ * 从 JS 调用栈自底向上定位“真正发起请求”的扩展（排除顶部透明 fetch 包装帧，并识别酒馆主对话宿主流程）。
  * 原理：在调用栈中，透明 fetch 包装层位于顶部（靠近 wrappedFetch，位于酒馆宿主发送器之上）；
  * 真正发起请求的扩展位于栈底（若经由 openai.js / custom-request.js 等宿主发送器，则位于其之下）。
+ * 如果调用链经过酒馆主对话生成帧（sendStreamingRequest，或不含 generateQuietPrompt 的 finishGenerating/sendTextareaMessage），
+ * 则即便最底层由预设/快捷发送扩展（如 wkwk-yushe、快捷回复等）触发，本质仍是主对话正文请求。
  * @param {string[]} stack
- * @returns {{ thirdPartyExt: string, isBaiBaiOrigin: boolean, isAcuOrigin: boolean, isBuiltInSummary: boolean }}
+ * @returns {{
+ *   thirdPartyExt: string,
+ *   isBaiBaiOrigin: boolean,
+ *   isAcuOrigin: boolean,
+ *   isBuiltInSummary: boolean,
+ *   isMainChatHostFlow: boolean,
+ *   isQuietHostFlow: boolean,
+ *   isCustomRequest: boolean,
+ * }}
  */
 function resolveOriginatorFromStack(stack) {
     if (!Array.isArray(stack) || stack.length === 0) {
-        return { thirdPartyExt: '', isBaiBaiOrigin: false, isAcuOrigin: false, isBuiltInSummary: false };
+        return {
+            thirdPartyExt: '',
+            isBaiBaiOrigin: false,
+            isAcuOrigin: false,
+            isBuiltInSummary: false,
+            isMainChatHostFlow: false,
+            isQuietHostFlow: false,
+            isCustomRequest: false,
+        };
     }
 
     const lines = stack.map(s => String(s));
@@ -183,6 +201,16 @@ function resolveOriginatorFromStack(stack) {
     // 如果经由酒馆宿主发送器发送，只检查其之下的真正调用方，彻底忽略上层所有 fetch 包装器（即便已被压缩混淆）
     const hostAndBelow = hostSenderIdx >= 0 ? lines.slice(hostSenderIdx) : lines;
     const candidateLines = hostSenderIdx >= 0 ? lines.slice(hostSenderIdx + 1) : lines;
+
+    const isCustomRequest = hostAndBelow.some(l => /\/scripts\/custom-request\.js/i.test(l));
+    const isQuietHostFlow = hostAndBelow.some(l => /\b(generateRaw|generateRawData|generateQuietPrompt)\b/i.test(l));
+    const hasMainStreamingFrame = hostAndBelow.some(l =>
+        /\b(sendStreamingRequest|generateTextGenWithStreaming|generateNovelWithStreaming|generateKoboldWithStreaming)\b/i.test(l),
+    );
+    const hasMainFinishFrame = hostAndBelow.some(l =>
+        /\b(finishGenerating|sendTextareaMessage|generateGroupWrapper)\b/i.test(l),
+    );
+    const isMainChatHostFlow = hasMainStreamingFrame || (hasMainFinishFrame && !isQuietHostFlow);
 
     const WRAPPER_ONLY = new Set(['st-traffic-inspector', 'js-slash-runner']);
     let deepestThirdParty = '';
@@ -215,7 +243,15 @@ function resolveOriginatorFromStack(stack) {
         break;
     }
 
-    return { thirdPartyExt: deepestThirdParty, isBaiBaiOrigin, isAcuOrigin, isBuiltInSummary };
+    return {
+        thirdPartyExt: deepestThirdParty,
+        isBaiBaiOrigin,
+        isAcuOrigin,
+        isBuiltInSummary,
+        isMainChatHostFlow,
+        isQuietHostFlow,
+        isCustomRequest,
+    };
 }
 
 /**
@@ -231,7 +267,7 @@ function resolveOriginatorFromStack(stack) {
  * @returns {{ sourceId: string, sourceLabel: string, taskLabel: string, badgeClass: string }}
  */
 export function classifyRequest(ctx) {
-    const { kind, payload, init, stack } = ctx;
+    const { kind, transport, payload, init, stack } = ctx;
     const { sample, firstSystem, lastSystem, hasBaiBaiMainInjection } = samplePayloadText(payload);
     const toolNames = Array.isArray(payload?.tools)
         ? payload.tools.map(t => t?.function?.name || t?.name || '').filter(Boolean)
@@ -311,8 +347,18 @@ export function classifyRequest(ctx) {
         };
     }
 
-    // 4. 其他第三方扩展自动识别（只认真正发起者，忽略上层透明 fetch 包装器）
-    if (origin.thirdPartyExt) {
+    // 4. 其他第三方扩展自动识别
+    // - 排除酒馆主对话宿主流程（如预设/快捷按钮扩展触发 Generate / sendStreamingRequest / finishGenerating）
+    // - 排除经酒馆后端发送且开启 stream: true 的正文请求（酒馆 openai.js 对 quiet 后台任务恒设 stream: false，
+    //   避免预设扩展异步包装 window.fetch 断栈后把主对话正文误归进「向量/其他」）
+    const isTavernStreamingMainChat =
+        transport === 'tavern-backend' &&
+        kind === 'chat' &&
+        payload?.stream === true &&
+        !origin.isCustomRequest &&
+        !origin.isQuietHostFlow;
+
+    if (origin.thirdPartyExt && !origin.isMainChatHostFlow && !isTavernStreamingMainChat) {
         return {
             sourceId: 'other-ext',
             sourceLabel: origin.thirdPartyExt,
@@ -320,7 +366,7 @@ export function classifyRequest(ctx) {
             badgeClass: 'stti-badge-aux',
         };
     }
-    if (origin.isBuiltInSummary) {
+    if (origin.isBuiltInSummary && !origin.isMainChatHostFlow) {
         return {
             sourceId: 'other-ext',
             sourceLabel: '记忆/总结',
@@ -339,7 +385,7 @@ export function classifyRequest(ctx) {
         };
     }
 
-    const isQuietOrNonStream = payload?.stream === false;
+    const isQuietOrNonStream = payload?.stream === false && !origin.isMainChatHostFlow;
     const hasToolCallsPreset = toolNames.length > 0;
     const taskLabel = hasToolCallsPreset
         ? `主对话 (含 ${toolNames.length} 个工具)`
