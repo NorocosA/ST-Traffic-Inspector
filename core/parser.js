@@ -36,6 +36,9 @@ export function stringifyContent(content) {
                 if (part.inline_data && typeof part.inline_data.data === 'string' && part.inline_data.data.length > 256) {
                     return `[inline_data: ${part.inline_data.mime_type || 'binary'} (已折叠 ${part.inline_data.data.length} 字符)]`;
                 }
+                if (part.inlineData && typeof part.inlineData.data === 'string' && part.inlineData.data.length > 256) {
+                    return `[inlineData: ${part.inlineData.mimeType || 'binary'} (已折叠 ${part.inlineData.data.length} 字符)]`;
+                }
                 if (part.type === 'tool_use') return `[tool_use: ${part.name}]\n${JSON.stringify(part.input ?? {}, null, 2)}`;
                 if (part.type === 'tool_result') return `[tool_result: ${part.tool_use_id || ''}]\n${stringifyContent(part.content)}`;
                 if (typeof part.text === 'string') return part.thought ? `[thought]\n${part.text}` : part.text;
@@ -448,13 +451,18 @@ export function createSseAccumulator() {
     let errorMessage = '';
     let usage = null;
     let chunkCount = 0;
+    let sawDone = false;
 
     /** @type {Map<number, { id: string, type: string, function: { name: string, arguments: string } }>} */
     const toolCallsByIndex = new Map();
     const contentBlocksByIndex = new Map();
 
     const feedEvent = (eventType, payloadText) => {
-        if (!payloadText || payloadText === '[DONE]') return;
+        if (!payloadText) return;
+        if (payloadText === '[DONE]') {
+            sawDone = true;
+            return;
+        }
         let json;
         try {
             json = JSON.parse(payloadText);
@@ -462,6 +470,11 @@ export function createSseAccumulator() {
             return;
         }
         chunkCount += 1;
+
+        const evtType = json?.type || eventType;
+        if (evtType === 'message_stop' || evtType === 'response.completed') {
+            sawDone = true;
+        }
 
         if (json?.error) {
             errorMessage = typeof json.error === 'string'
@@ -649,6 +662,7 @@ export function createSseAccumulator() {
             finishReason,
             errorMessage,
             chunkCount,
+            sawDone,
         };
     };
 
@@ -656,6 +670,8 @@ export function createSseAccumulator() {
         rawText: text,
         reasoning,
         chunkCount,
+        sawDone,
+        finishReason,
     });
 
     return { pushText, peek, finish };

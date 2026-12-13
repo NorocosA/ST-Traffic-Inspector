@@ -108,12 +108,26 @@ export function createInspectorUI(store, options = {}) {
     if (!showFab) fab.classList.add('stti-hidden');
     document.body.appendChild(fab);
 
-    // 简易拖拽支持（统一用 right + top 锚定，免疫酒馆 <=1000px 下 html transform+height:0 导致的 bottom 漂移）
+    // 简易拖拽支持（统一用 right + top 锚定，免疫酒馆 <=1000px 下 html transform+height:0 导致的 bottom 漂移，并记忆拖拽位置）
+    const FAB_POS_KEY = 'stti_fab_pos_v1';
     let fabRight = 18;
-    let fabBottomOffset = 96; // 距底部距离，换算为 top = vh - fabBottomOffset - fabH
+    let fabBottomOffset = 148; // 略高于右下角常见桌宠/双马尾悬浮球，减少重叠
+    try {
+        const savedPos = JSON.parse(localStorage.getItem(FAB_POS_KEY) || 'null');
+        if (savedPos && Number.isFinite(savedPos.right) && Number.isFinite(savedPos.bottom)) {
+            fabRight = savedPos.right;
+            fabBottomOffset = savedPos.bottom;
+        }
+    } catch {
+        // 忽略本地存储读取异常
+    }
 
     function positionFab() {
-        const vw = Math.round(window.visualViewport?.width || window.innerWidth || 1280);
+        const vw = Math.round(Math.min(
+            window.innerWidth || 1280,
+            document.documentElement?.clientWidth || window.innerWidth || 1280,
+            window.visualViewport?.width || 99999,
+        ));
         const vh = Math.round(window.visualViewport?.height || window.innerHeight || 800);
         const fabH = fab.offsetHeight || 34;
         const fabW = fab.offsetWidth || 88;
@@ -149,7 +163,15 @@ export function createInspectorUI(store, options = {}) {
     fab.addEventListener('pointerup', () => {
         const wasMoved = dragState?.moved;
         dragState = null;
-        if (!wasMoved) open();
+        if (wasMoved) {
+            try {
+                localStorage.setItem(FAB_POS_KEY, JSON.stringify({ right: Math.round(fabRight), bottom: Math.round(fabBottomOffset) }));
+            } catch {
+                // 忽略本地存储写入异常
+            }
+        } else {
+            open();
+        }
     });
 
     // 2. 模态审查面板
@@ -207,7 +229,11 @@ export function createInspectorUI(store, options = {}) {
      * 显式写入 --stti-vw / --stti-vh + top/left，彻底规避酒馆 <=1000px 下 html 零高度塌缩问题。
      */
     function applyDynamicLayout() {
-        const vw = Math.round(window.visualViewport?.width || window.innerWidth || 1280);
+        const vw = Math.round(Math.min(
+            window.innerWidth || 1280,
+            document.documentElement?.clientWidth || window.innerWidth || 1280,
+            window.visualViewport?.width || 99999,
+        ));
         const vh = Math.round(window.visualViewport?.height || window.innerHeight || 800);
         const aspect = vw / Math.max(1, vh);
 
@@ -225,20 +251,22 @@ export function createInspectorUI(store, options = {}) {
         modalEl.dataset.layout = nextMode;
         modalEl.dataset.mobileView = mobileView;
 
-        // 按当前视口比例动态写入 CSS 变量
+        // 按当前视口比例动态写入 CSS 变量（严格扣除遮罩内边距，避免窄屏/半屏出现左右裁切）
         if (nextMode === 'portrait') {
             modalEl.style.setProperty('--stti-modal-w', `${vw}px`);
             modalEl.style.setProperty('--stti-modal-h', `${vh}px`);
             modalEl.style.setProperty('--stti-sidebar-w', '100%');
         } else if (nextMode === 'compact') {
-            const sidebarW = Math.round(Math.max(215, Math.min(280, vw * 0.31)));
-            modalEl.style.setProperty('--stti-modal-w', `${Math.round(vw * 0.98)}px`);
-            modalEl.style.setProperty('--stti-modal-h', `${Math.round(vh * 0.94)}px`);
+            const sidebarW = Math.round(Math.max(205, Math.min(268, vw * 0.29)));
+            const modalW = Math.max(300, vw - 16);
+            const modalH = Math.max(320, vh - 24);
+            modalEl.style.setProperty('--stti-modal-w', `${modalW}px`);
+            modalEl.style.setProperty('--stti-modal-h', `${modalH}px`);
             modalEl.style.setProperty('--stti-sidebar-w', `${sidebarW}px`);
         } else {
             const sidebarW = Math.round(Math.max(268, Math.min(360, vw * 0.25)));
-            const modalW = Math.round(Math.min(1440, vw * 0.94));
-            const modalH = Math.round(Math.min(940, vh * 0.9));
+            const modalW = Math.round(Math.min(1440, vw - 32));
+            const modalH = Math.round(Math.min(940, vh - 32));
             modalEl.style.setProperty('--stti-modal-w', `${modalW}px`);
             modalEl.style.setProperty('--stti-modal-h', `${modalH}px`);
             modalEl.style.setProperty('--stti-sidebar-w', `${sidebarW}px`);
@@ -408,7 +436,12 @@ export function createInspectorUI(store, options = {}) {
             const isLong = m.content.length > 420 || Boolean(m.toolCalls?.length);
             const isExpanded = expandAllMsgs || expandedMsgKeys.has(key) || !isLong;
             const pct = Math.min(100, Math.max(1, Math.round((m.chars / totalMsgChars) * 100)));
-            const shownText = isExpanded ? m.content : `${m.content.slice(0, 420)}\n…（已折叠剩余 ${(m.content.length - 420).toLocaleString()} 字，点右侧「展开全文」查看 100% 完整内容）`;
+            const remainChars = Math.max(0, m.content.length - 420);
+            const shownText = isExpanded
+                ? (m.content || (m.toolCalls?.length ? `（纯工具调用消息，共 ${m.toolCalls.length} 个 tool_call）` : ''))
+                : remainChars > 0
+                    ? `${m.content.slice(0, 420)}\n…（已折叠剩余 ${remainChars.toLocaleString()} 字${m.toolCalls?.length ? ` 及 ${m.toolCalls.length} 个工具调用` : ''}，点右侧「展开全文」查看 100% 完整内容）`
+                    : `${m.content ? `${m.content}\n` : ''}…（含 ${m.toolCalls.length} 个工具调用，点右侧「展开全文」查看完整参数）`;
 
             return `
                 <div class="stti-msg-card">

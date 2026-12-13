@@ -50,6 +50,16 @@ test('redact: 彻底脱敏所有常见 Key、Header、URL 参数与 custom_inclu
     assert.ok(payload.custom_include_headers.includes('[REDACTED]'));
     assert.ok(!payload.messages[0].content.includes('sk-abcdef1234567890'));
     assert.ok(!redactText('AIzaSyD1234567890abcdefghij12345').includes('AIza'));
+
+    // 超长内联 base64 图片在 sanitizePayload 层即折叠，避免 rawRequestBody 与导出膨胀数 MB
+    const bigPng = `data:image/png;base64,${'A'.repeat(20000)}`;
+    const imgPayload = sanitizePayload({
+        messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: bigPng } }] }],
+        contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'image/png', data: 'B'.repeat(20000) } }] }],
+    });
+    assert.ok(imgPayload.messages[0].content[0].image_url.url.includes('[已折叠'));
+    assert.ok(imgPayload.messages[0].content[0].image_url.url.length < 120);
+    assert.ok(imgPayload.contents[0].parts[0].inlineData.data.includes('[已折叠'));
 });
 
 test('parser: Chat Completions / Messages / Responses / Gemini 多协议流式与非流式还原', () => {
@@ -607,4 +617,49 @@ test('interceptor: 流式读流中途被用户 Abort 中止时统一标为 abort
     assert.equal(rec.rawReply, '中止前已收到的正文');
     assert.ok(rec.rawResponsePreview.includes('中止前已收到的正文'));
     assert.ok(!rec.errorMessage.includes('旁路读取响应异常'));
+});
+
+test('interceptor: SSE 收完 [DONE] 或 finish_reason 后上游包装层触发 AbortError 仍应标为 success', async () => {
+    const controller = new AbortController();
+    const encoder = new TextEncoder();
+    const mockHost = {
+        location: { href: 'http://127.0.0.1:8000/', origin: 'http://127.0.0.1:8000' },
+        fetch: async (_input, init) => {
+            const stream = new ReadableStream({
+                start(ctrl) {
+                    ctrl.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"完整正文"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":4}}\n\n'));
+                    ctrl.enqueue(encoder.encode('data: [DONE]\n\n'));
+                    init.signal.addEventListener('abort', () => {
+                        const abortErr = new Error('BodyStreamBuffer was aborted');
+                        abortErr.name = 'AbortError';
+                        ctrl.error(abortErr);
+                    }, { once: true });
+                },
+            });
+            return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+        },
+    };
+
+    const store = createTrafficStore({ maxRecords: 10 });
+    store.install(mockHost);
+
+    const resp = await mockHost.fetch('/api/backends/chat-completions/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'pg-gemini-3.5-flash-lite', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+        signal: controller.signal,
+    });
+
+    const reader = resp.body.getReader();
+    await reader.read();
+    await reader.read();
+    // 模拟酒馆 / 双马尾在读完 [DONE] 后立刻中止连接
+    controller.abort();
+    await new Promise(r => setTimeout(r, 40));
+
+    const rec = store.getRecords()[0];
+    assert.equal(rec.status, 'success');
+    assert.equal(rec.errorMessage, '');
+    assert.equal(rec.rawReply, '完整正文');
+    assert.equal(rec.usage.promptTokens, 100);
 });

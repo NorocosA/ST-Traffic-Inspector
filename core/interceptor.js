@@ -130,15 +130,19 @@ export function createTrafficStore(initialOptions = {}) {
                     if (sseRawSample.length < MAX_RAW_SSE_CHARS) {
                         sseRawSample += textChunk.slice(0, MAX_RAW_SSE_CHARS - sseRawSample.length);
                     }
+                    const snapNow = sseAcc.peek();
+                    if (snapNow.sawDone) {
+                        reader.cancel().catch(() => {});
+                        break;
+                    }
                     const now = Date.now();
                     if (now - lastNotify > 250) {
                         lastNotify = now;
-                        const snap = sseAcc.peek();
                         updateRecord(rec, {
                             durationMs: now - rec.startedAt,
-                            rawReply: redactText(snap.rawText),
-                            reasoning: redactText(snap.reasoning),
-                            sseChunkCount: snap.chunkCount,
+                            rawReply: redactText(snapNow.rawText),
+                            reasoning: redactText(snapNow.reasoning),
+                            sseChunkCount: snapNow.chunkCount,
                         });
                     }
                 }
@@ -226,9 +230,15 @@ export function createTrafficStore(initialOptions = {}) {
                 /\babort(ed)?\b/i.test(errMsg),
             );
             const partialPatch = {};
+            let completedBeforeAbort = false;
             if (sseAcc) {
                 const partial = sseAcc.finish();
                 const split = splitInlineThinkBlocks(partial.rawText, partial.reasoning);
+                const hasOutput = Boolean(partial.rawText || partial.reasoning || partial.toolCalls.length > 0);
+                // 兼容酒馆/双马尾/TRANS-AM 等在收完 [DONE] 或 finish_reason 后主动中止底层流释放连接
+                if (isAbort && clonedResp.ok && !partial.errorMessage && (partial.sawDone || (partial.finishReason && hasOutput))) {
+                    completedBeforeAbort = true;
+                }
                 Object.assign(partialPatch, {
                     rawReply: redactText(partial.rawText),
                     cleanReply: redactText(split.contentWithoutThink),
@@ -242,13 +252,13 @@ export function createTrafficStore(initialOptions = {}) {
             }
             updateRecord(rec, {
                 ...partialPatch,
-                status: isAbort ? 'aborted' : 'error',
+                status: completedBeforeAbort ? 'success' : (isAbort ? 'aborted' : 'error'),
                 httpStatus: clonedResp.status,
                 httpStatusText: clonedResp.statusText || '',
                 responseContentType: contentType,
                 finishedAt,
                 durationMs: finishedAt - rec.startedAt,
-                errorMessage: redactText(isAbort ? errMsg : `旁路读取响应异常: ${errMsg}`),
+                errorMessage: completedBeforeAbort ? '' : redactText(isAbort ? errMsg : `旁路读取响应异常: ${errMsg}`),
             });
         }
     }

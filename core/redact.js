@@ -165,6 +165,21 @@ function sanitizeCustomIncludeHeaders(raw) {
 }
 
 /**
+ * 折叠超长内联 base64 Data URI（如转图片破限生成的多页 PNG/JPEG），避免在请求体快照、导出与面板渲染中膨胀数 MB。
+ * @param {string} value
+ * @returns {string}
+ */
+function foldLargeDataUri(value) {
+    if (typeof value !== 'string' || value.length <= 512) return value;
+    if (/^data:[^;,\s]+;base64,/i.test(value)) {
+        const commaIdx = value.indexOf(',');
+        const prefix = commaIdx > 0 && commaIdx < 80 ? value.slice(0, commaIdx + 1) : 'data:;base64,';
+        return `${prefix}... [已折叠 ${value.length} 字符]`;
+    }
+    return value;
+}
+
+/**
  * 深度克隆并脱敏请求体 / 响应对象（不会修改原对象）。
  * @param {unknown} value
  * @param {{ maxDepth?: number }} [options]
@@ -174,7 +189,10 @@ function sanitizeCustomIncludeHeaders(raw) {
 export function sanitizePayload(value, options = {}, depth = 0) {
     const maxDepth = options.maxDepth ?? 16;
     if (value === null || value === undefined) return value;
-    if (typeof value === 'string') return redactText(value);
+    if (typeof value === 'string') {
+        const folded = foldLargeDataUri(value);
+        return folded !== value ? folded : redactText(value);
+    }
     if (typeof value !== 'object') return value;
     if (depth >= maxDepth) return '[MaxDepth]';
 
@@ -191,6 +209,11 @@ export function sanitizePayload(value, options = {}, depth = 0) {
             out[key] = val ? '[REDACTED]' : '';
         } else if (URL_BODY_KEYS.has(lower) && typeof val === 'string') {
             out[key] = redactUrl(val);
+        } else if ((lower === 'inline_data' || lower === 'inlinedata') && val && typeof val === 'object' && typeof val.data === 'string' && val.data.length > 512) {
+            out[key] = {
+                ...sanitizePayload(val, options, depth + 1),
+                data: `[已折叠 ${val.data.length} 字符 base64]`,
+            };
         } else {
             out[key] = sanitizePayload(val, options, depth + 1);
         }
