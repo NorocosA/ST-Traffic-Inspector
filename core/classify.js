@@ -40,6 +40,7 @@ export function matchAiEndpoint(rawUrl, method = 'GET') {
         if (
             pathname === '/api/backends/text-completions/generate' ||
             pathname === '/api/backends/kobold/generate' ||
+            pathname === '/api/backends/koboldhorde/generate' ||
             pathname === '/api/backends/novelai/generate' ||
             pathname === '/api/backends/horde/generate'
         ) {
@@ -75,15 +76,18 @@ export function matchAiEndpoint(rawUrl, method = 'GET') {
 }
 
 /**
- * 提取请求体中的文本样本与首条 system 文本，用于准确判断来源任务类型。
+ * 提取请求体中的文本样本、首尾 system 文本以及主对话注入标记，用于准确判断来源任务类型。
  * @param {any} payload
- * @returns {{ sample: string, firstSystem: string, lastSystem: string }}
+ * @returns {{ sample: string, firstSystem: string, lastSystem: string, hasBaiBaiMainInjection: boolean }}
  */
 function samplePayloadText(payload) {
-    if (!payload || typeof payload !== 'object') return { sample: '', firstSystem: '', lastSystem: '' };
+    if (!payload || typeof payload !== 'object') {
+        return { sample: '', firstSystem: '', lastSystem: '', hasBaiBaiMainInjection: false };
+    }
     const chunks = [];
     let firstSystem = '';
     let lastSystem = '';
+    let hasBaiBaiMainInjection = false;
 
     const toText = (v, limit = 3500) => {
         if (typeof v === 'string') return v.slice(0, limit);
@@ -98,17 +102,40 @@ function samplePayloadText(payload) {
         return '';
     };
 
+    const checkInjection = (text) => {
+        if (!text) return;
+        if (text.includes('【柏宝书旁注读取与正文分工】') || text.includes('〔记忆系统私密简报｜仅你可见〕')) {
+            hasBaiBaiMainInjection = true;
+        }
+    };
+
+    const recordSystem = (v) => {
+        const t = toText(v);
+        if (t) {
+            if (!firstSystem) firstSystem = t;
+            lastSystem = t;
+            checkInjection(t);
+            chunks.push(t);
+        }
+    };
+
     const pushText = (v) => {
         const t = toText(v);
-        if (t) chunks.push(t);
+        if (t) {
+            checkInjection(t);
+            chunks.push(t);
+        }
     };
 
     if (typeof payload.system === 'string' || Array.isArray(payload.system)) {
-        const t = toText(payload.system);
-        if (t) { firstSystem = firstSystem || t; lastSystem = t; chunks.push(t); }
+        recordSystem(payload.system);
     }
-    if (typeof payload.system_instruction === 'object') pushText(payload.system_instruction?.parts);
-    if (typeof payload.instructions === 'string') pushText(payload.instructions);
+    if (typeof payload.system_instruction === 'object' && payload.system_instruction !== null) {
+        recordSystem(payload.system_instruction.parts);
+    }
+    if (typeof payload.instructions === 'string') {
+        recordSystem(payload.instructions);
+    }
     if (typeof payload.prompt === 'string') pushText(payload.prompt);
 
     if (Array.isArray(payload.messages) && payload.messages.length > 0) {
@@ -118,6 +145,7 @@ function samplePayloadText(payload) {
                 if (t) {
                     if (!firstSystem) firstSystem = t;
                     lastSystem = t;
+                    checkInjection(t);
                 }
             }
         }
@@ -133,31 +161,61 @@ function samplePayloadText(payload) {
         for (const item of payload.input.slice(0, 3)) pushText(item?.content);
     }
 
-    return { sample: chunks.join('\n'), firstSystem, lastSystem };
+    return { sample: chunks.join('\n'), firstSystem, lastSystem, hasBaiBaiMainInjection };
 }
 
 /**
- * 从 JS 调用栈提取真实发起请求的第三方扩展目录名（忽略透明 fetch 包装层）。
+ * 从 JS 调用栈自底向上定位“真正发起请求”的扩展（排除顶部透明 fetch 包装帧）。
+ * 原理：在调用栈中，透明 fetch 包装层位于顶部（靠近 wrappedFetch，位于酒馆宿主发送器之上）；
+ * 真正发起请求的扩展位于栈底（若经由 openai.js / custom-request.js 等宿主发送器，则位于其之下）。
  * @param {string[]} stack
- * @returns {string}
+ * @returns {{ thirdPartyExt: string, isBaiBaiOrigin: boolean, isAcuOrigin: boolean, isBuiltInSummary: boolean }}
  */
-function extractThirdPartyExtensionFromStack(stack) {
-    if (!Array.isArray(stack)) return '';
-    const IGNORED = new Set([
-        'st-traffic-inspector',
-        'js-slash-runner',
-        'st-baibai-book',
-        'shujuku',
-    ]);
-    for (const line of stack) {
-        const m = String(line).match(/\/scripts\/extensions\/third-party\/([^/?#]+)\//i);
-        if (!m) continue;
-        const rawName = decodeURIComponent(m[1]);
-        if (!IGNORED.has(rawName.toLowerCase())) {
-            return rawName;
-        }
+function resolveOriginatorFromStack(stack) {
+    if (!Array.isArray(stack) || stack.length === 0) {
+        return { thirdPartyExt: '', isBaiBaiOrigin: false, isAcuOrigin: false, isBuiltInSummary: false };
     }
-    return '';
+
+    const lines = stack.map(s => String(s));
+    const hostSenderIdx = lines.findIndex(l =>
+        /\/scripts\/(openai|custom-request|textgen-settings|kai-settings|nai-settings|horde)\.js|\/scripts\/extensions\/(?!third-party\/)|sendOpenAIRequest|sendGenerationRequest/i.test(l),
+    );
+    // 如果经由酒馆宿主发送器发送，只检查其之下的真正调用方，彻底忽略上层所有 fetch 包装器（即便已被压缩混淆）
+    const hostAndBelow = hostSenderIdx >= 0 ? lines.slice(hostSenderIdx) : lines;
+    const candidateLines = hostSenderIdx >= 0 ? lines.slice(hostSenderIdx + 1) : lines;
+
+    const WRAPPER_ONLY = new Set(['st-traffic-inspector', 'js-slash-runner']);
+    let deepestThirdParty = '';
+    let isBaiBaiOrigin = false;
+    let isAcuOrigin = false;
+    const isBuiltInSummary = hostAndBelow.some(l => /\/extensions\/(memory|summarize)\//i.test(l));
+
+    // 自底向上（从最外层调用方往里找）锁定真正的请求发起者
+    for (let i = candidateLines.length - 1; i >= 0; i--) {
+        const line = candidateLines[i];
+        const m = line.match(/\/scripts\/extensions\/third-party\/([^/?#]+)\//i);
+        if (!m) continue;
+        const name = decodeURIComponent(m[1]);
+        const lower = name.toLowerCase();
+        if (WRAPPER_ONLY.has(lower)) continue;
+
+        if (/st-baibai-book/i.test(lower)) {
+            isBaiBaiOrigin = true;
+            break;
+        }
+        if (/shujuku/i.test(lower)) {
+            // 若在宿主发送器之下直接命中，或处于非 hostSender 栈底且不是单层 wrapper 透传，则确认是 shujuku 发起
+            if (hostSenderIdx >= 0 || !/\b(wrapper|forward)\b/i.test(line)) {
+                isAcuOrigin = true;
+                break;
+            }
+            continue;
+        }
+        deepestThirdParty = name;
+        break;
+    }
+
+    return { thirdPartyExt: deepestThirdParty, isBaiBaiOrigin, isAcuOrigin, isBuiltInSummary };
 }
 
 /**
@@ -173,28 +231,18 @@ function extractThirdPartyExtensionFromStack(stack) {
  * @returns {{ sourceId: string, sourceLabel: string, taskLabel: string, badgeClass: string }}
  */
 export function classifyRequest(ctx) {
-    const { kind, transport, payload, init, stack } = ctx;
-    const stackText = Array.isArray(stack) ? stack.join('\n') : '';
-    const { sample, firstSystem, lastSystem } = samplePayloadText(payload);
+    const { kind, payload, init, stack } = ctx;
+    const { sample, firstSystem, lastSystem, hasBaiBaiMainInjection } = samplePayloadText(payload);
     const toolNames = Array.isArray(payload?.tools)
         ? payload.tools.map(t => t?.function?.name || t?.name || '').filter(Boolean)
         : [];
 
-    const hasMainChatHostFrame = /\/scripts\/openai\.js|sendOpenAIRequest/i.test(stackText);
+    const origin = resolveOriginatorFromStack(stack);
     const isAcuSymbol = Boolean(init && typeof init === 'object' && init[ACU_INTERNAL_FETCH_SYMBOL]);
     const hasTurnTools = toolNames.some(name => /^turn_\d+/i.test(name));
-    // 注意：shujuku 的 host-generation-interceptor 会包装全局 fetch 做透传，因此主对话的调用栈里也可能出现 shujuku 帧；
-    // 只有带内部 Symbol、turn_ 工具、直连/向量端点，或调用栈无主对话透传特征时，才认定为龙血数据库请求。
-    const hasAcuFrame = /\/third-party\/[^/]*shujuku[^/]*\/|_ACU\b/i.test(stackText);
-    const isAcuDirectOrAux = hasAcuFrame && (
-        transport === 'direct-external' ||
-        kind === 'embedding' ||
-        kind === 'rerank' ||
-        !hasMainChatHostFrame
-    );
 
     // 1. 龙血玄黄·数据库 (AlbusKen/shujuku)
-    if (isAcuSymbol || hasTurnTools || isAcuDirectOrAux) {
+    if (isAcuSymbol || hasTurnTools || origin.isAcuOrigin) {
         let taskLabel = '数据库请求';
         if (kind === 'embedding') taskLabel = '数据库-向量嵌入';
         else if (kind === 'rerank') taskLabel = '数据库-重排';
@@ -218,18 +266,15 @@ export function classifyRequest(ctx) {
 
     // 2. 柏宝书 (ST-BaiBai-Book)
     // 严格区分“柏宝书后台任务”与“柏宝书注入到主对话中的私密简报/旁注说明”，禁止用宽泛关键词 '柏宝书' 匹配。
-    const isBaiBaiStack = /\/third-party\/[^/]*ST-BaiBai-Book[^/]*\//i.test(stackText);
-    const hasBaiBaiMainInjection =
-        sample.includes('【柏宝书旁注读取与正文分工】') ||
-        sample.includes('〔记忆系统私密简报｜仅你可见〕');
-    const isBaiBaiTaskPrompt = !hasBaiBaiMainInjection && (
+    const isBaiBaiTaskPrompt =
         firstSystem.includes('<nvwa_standalone_core>') ||
-        sample.includes('你是严谨的剧情记忆整理员') ||
-        (lastSystem.includes('【输出前核查】') && lastSystem.includes('【检查记录与最终结果输出协议】')) ||
-        (sample.includes('INTENT:') && sample.includes('Q1:') && /检索|query|重写/i.test(sample))
-    );
+        (!hasBaiBaiMainInjection && (
+            sample.includes('你是严谨的剧情记忆整理员') ||
+            (lastSystem.includes('【输出前核查】') && lastSystem.includes('【检查记录与最终结果输出协议】')) ||
+            (sample.includes('INTENT:') && sample.includes('Q1:') && /检索|query|重写/i.test(sample))
+        ));
 
-    if (isBaiBaiStack || isBaiBaiTaskPrompt) {
+    if (origin.isBaiBaiOrigin || isBaiBaiTaskPrompt) {
         let taskLabel = '柏宝书-记忆任务';
         if (kind === 'embedding') {
             taskLabel = '柏宝书-向量嵌入';
@@ -266,25 +311,16 @@ export function classifyRequest(ctx) {
         };
     }
 
-    // 4. 其他第三方扩展自动识别（优先按真实调用栈目录名标注）
-    const extDirName = extractThirdPartyExtensionFromStack(stack);
-    if (extDirName) {
+    // 4. 其他第三方扩展自动识别（只认真正发起者，忽略上层透明 fetch 包装器）
+    if (origin.thirdPartyExt) {
         return {
             sourceId: 'other-ext',
-            sourceLabel: extDirName,
-            taskLabel: `${extDirName}`,
+            sourceLabel: origin.thirdPartyExt,
+            taskLabel: origin.thirdPartyExt,
             badgeClass: 'stti-badge-aux',
         };
     }
-    if (/story-oracle/i.test(stackText)) {
-        return {
-            sourceId: 'other-ext',
-            sourceLabel: 'Story-Oracle',
-            taskLabel: '扩展请求',
-            badgeClass: 'stti-badge-aux',
-        };
-    }
-    if (/\/extensions\/(memory|summarize)\//i.test(stackText)) {
+    if (origin.isBuiltInSummary) {
         return {
             sourceId: 'other-ext',
             sourceLabel: '记忆/总结',

@@ -328,6 +328,124 @@ test('classify & match: 正确匹配各类端点与忽略无关请求', () => {
     });
     assert.equal(mainPassingThroughShujuku.sourceId, 'main');
     assert.equal(mainPassingThroughShujuku.taskLabel, '主对话');
+
+    // 回归测试 4：同时装了 shujuku 和柏宝书，柏宝书发出的摘要请求穿过 shujuku 包装帧，必须归为柏宝书而非龙血数据库
+    const baibaiThroughShujuku = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            stream: false,
+            messages: [{ role: 'system', content: '<nvwa_standalone_core>\n你是严谨的剧情记忆整理员' }],
+        },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:240:28)',
+            'at wrapper (http://127.0.0.1:8000/scripts/extensions/third-party/shujuku/index.js:55:10)',
+            'at requestCompletionAtUrl (http://127.0.0.1:8000/scripts/extensions/third-party/ST-BaiBai-Book/dist/index.js:120:9)',
+        ],
+    });
+    assert.equal(baibaiThroughShujuku.sourceId, 'baibai');
+    assert.equal(baibaiThroughShujuku.taskLabel, '柏宝书-单楼摘要');
+
+    // 回归测试 5：主对话穿过任意第三方 fetch 包装器（位于 openai.js 之上），仍应归为主对话
+    const mainThroughRandomFetchWrapper = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: { stream: true, messages: [{ role: 'user', content: 'hi' }] },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:240:28)',
+            'at customFetchPatch (http://127.0.0.1:8000/scripts/extensions/third-party/some-fetch-hook/index.js:12:5)',
+            'at sendOpenAIRequest (http://127.0.0.1:8000/scripts/openai.js:1200:25)',
+        ],
+    });
+    assert.equal(mainThroughRandomFetchWrapper.sourceId, 'main');
+    assert.equal(mainThroughRandomFetchWrapper.taskLabel, '主对话');
+
+    // 回归测试 6：shujuku 通过 generateRaw 位于 openai.js 之下调用，应准确归为龙血数据库
+    const shujukuViaGenerateRaw = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: { stream: false, messages: [{ role: 'system', content: '请执行 tableEdit 填表' }] },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:240:28)',
+            'at sendOpenAIRequest (http://127.0.0.1:8000/scripts/openai.js:1200:25)',
+            'at generateRaw (http://127.0.0.1:8000/script.js:4500:12)',
+            'at generateRawImpl_ACU (http://127.0.0.1:8000/scripts/extensions/third-party/shujuku/index.js:880:18)',
+        ],
+    });
+    assert.equal(shujukuViaGenerateRaw.sourceId, 'shujuku');
+    assert.equal(shujukuViaGenerateRaw.taskLabel, '数据库-填表/更新');
+
+    // 回归测试 7：文本补全或内置记忆总结穿过压缩混淆后的 shujuku fetch 包装帧，不能被误判为龙血数据库
+    const textGenThroughMinifiedShujuku = classifyRequest({
+        url: '/api/backends/text-completions/generate',
+        kind: 'text',
+        transport: 'tavern-backend',
+        payload: { prompt: 'hello world' },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:240:28)',
+            'at a (http://127.0.0.1:8000/scripts/extensions/third-party/shujuku/dist/index.js:1:9001)',
+            'at r (http://127.0.0.1:8000/scripts/extensions/third-party/shujuku/dist/index.js:1:8910)',
+            'at sendTextCompletion (http://127.0.0.1:8000/scripts/textgen-settings.js:1292:25)',
+            'at Generate (http://127.0.0.1:8000/script.js:3500:10)',
+        ],
+    });
+    assert.equal(textGenThroughMinifiedShujuku.sourceId, 'main');
+    assert.equal(textGenThroughMinifiedShujuku.taskLabel, '文本补全');
+
+    // 回归测试 8：其他插件经由 custom-request.js (ChatCompletionService) 穿过压缩版 shujuku，仍应准确归为发起插件
+    const pluginViaCustomRequest = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: { stream: false, messages: [{ role: 'user', content: 'run task' }] },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:240:28)',
+            'at r (http://127.0.0.1:8000/scripts/extensions/third-party/shujuku/dist/index.js:1:8910)',
+            'at processRequest (http://127.0.0.1:8000/scripts/custom-request.js:463:26)',
+            'at runSummary (http://127.0.0.1:8000/scripts/extensions/third-party/my-story-helper/index.js:44:12)',
+        ],
+    });
+    assert.equal(pluginViaCustomRequest.sourceId, 'other-ext');
+    assert.equal(pluginViaCustomRequest.sourceLabel, 'my-story-helper');
+
+    // 回归测试 9：内置 memory 摘要穿过压缩版 shujuku，应归为内置记忆/总结而非龙血数据库
+    const builtInMemoryThroughShujuku = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: { stream: false, messages: [{ role: 'user', content: 'summarize chat' }] },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:240:28)',
+            'at r (http://127.0.0.1:8000/scripts/extensions/third-party/shujuku/dist/index.js:1:8910)',
+            'at summarizeNow (http://127.0.0.1:8000/scripts/extensions/memory/index.js:210:15)',
+        ],
+    });
+    assert.equal(builtInMemoryThroughShujuku.sourceId, 'other-ext');
+    assert.equal(builtInMemoryThroughShujuku.sourceLabel, '记忆/总结');
+
+    // 回归测试 10：反代模式下无 JS 栈的 Gemini 原生格式柏宝书任务（system_instruction）仍可准确识别
+    const geminiProxyBaiBai = classifyRequest({
+        url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+        kind: 'chat',
+        transport: 'direct-external',
+        payload: {
+            system_instruction: { parts: [{ text: '<nvwa_standalone_core>\n请按协议输出摘要' }] },
+            contents: [{ role: 'user', parts: [{ text: '楼层内容' }] }],
+        },
+        init: {},
+        stack: [],
+    });
+    assert.equal(geminiProxyBaiBai.sourceId, 'baibai');
+    assert.equal(geminiProxyBaiBai.taskLabel, '柏宝书-单楼摘要');
 });
 
 test('parser: 准确检测酒馆后端二次转换提示并提取 custom_include_body / custom_exclude_body', () => {
