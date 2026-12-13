@@ -103,6 +103,9 @@ export function extractRequestInput(payload) {
     if (typeof payload.instructions === 'string' && payload.instructions) {
         pushMsg('system', payload.instructions);
     }
+    if (typeof payload.instruction === 'string' && payload.instruction) {
+        pushMsg('instruction', payload.instruction);
+    }
 
     // OpenAI / Messages / ST Chat Completions messages
     if (Array.isArray(payload.messages)) {
@@ -162,8 +165,13 @@ export function extractRequestInput(payload) {
         'presence_penalty',
         'frequency_penalty',
         'reasoning_effort',
+        'enable_thinking',
         'tool_choice',
         'response_format',
+        'top_n',
+        'return_documents',
+        'encoding_format',
+        'dimensions',
         'reverse_proxy',
         'custom_url',
         'custom_prompt_post_processing',
@@ -291,9 +299,10 @@ export function normalizeUsage(raw) {
 /**
  * 解析非流式 JSON 响应。
  * @param {any} data
+ * @param {{ ok?: boolean }} [options]
  * @returns {{ rawText: string, reasoning: string, toolCalls: any[], usage: any, finishReason: string, errorMessage: string }}
  */
-export function parseJsonResponse(data) {
+export function parseJsonResponse(data, options = {}) {
     const result = {
         rawText: '',
         reasoning: '',
@@ -309,12 +318,46 @@ export function parseJsonResponse(data) {
     }
 
     if (data.error) {
-        result.errorMessage = typeof data.error === 'string'
-            ? data.error
-            : data.error.message || JSON.stringify(data.error);
+        if (typeof data.error === 'string') {
+            result.errorMessage = data.error;
+        } else {
+            const code = data.error.code;
+            const msg = data.error.message || JSON.stringify(data.error);
+            result.errorMessage = code !== undefined && code !== null && code !== '' && !String(msg).includes(String(code))
+                ? `[${code}] ${msg}`
+                : msg;
+        }
+    } else {
+        const hasNormalOutput = Boolean(
+            (Array.isArray(data.choices) && data.choices.length > 0) ||
+            Array.isArray(data.content) ||
+            typeof data.content === 'string' ||
+            (Array.isArray(data.candidates) && data.candidates.length > 0) ||
+            Array.isArray(data.output) ||
+            Array.isArray(data.outputs) ||
+            Array.isArray(data.results) ||
+            Array.isArray(data.data?.results) ||
+            (Array.isArray(data.data) && data.data.length > 0) ||
+            (Array.isArray(data.embeddings) && data.embeddings.length > 0) ||
+            Array.isArray(data.embedding?.values),
+        );
+        if (options.ok === false || !hasNormalOutput) {
+            const topMsg =
+                (typeof data.message === 'string' && data.message.trim()) ||
+                (typeof data.msg === 'string' && data.msg.trim()) ||
+                (typeof data.detail === 'string' && data.detail.trim()) ||
+                (Array.isArray(data.detail) ? JSON.stringify(data.detail) : '');
+            if (topMsg) {
+                const code = data.code ?? data.err_code ?? data.error_code;
+                result.errorMessage =
+                    code !== undefined && code !== null && code !== '' && code !== 0 && !topMsg.includes(String(code))
+                        ? `[${code}] ${topMsg}`
+                        : topMsg;
+            }
+        }
     }
 
-    result.usage = normalizeUsage(data.usage ?? data.usageMetadata);
+    result.usage = normalizeUsage(data.usage ?? data.usageMetadata ?? data.meta?.tokens ?? data.meta?.billed_units);
 
     // 1. OpenAI Chat Completions / Text Completions
     if (Array.isArray(data.choices) && data.choices.length > 0) {
@@ -429,8 +472,29 @@ export function parseJsonResponse(data) {
         result.rawText = JSON.stringify(data.results, null, 2);
         return result;
     }
-    if (Array.isArray(data.data) && data.data[0]?.embedding) {
+    if (Array.isArray(data.data?.results)) {
+        result.rawText = JSON.stringify(data.data.results, null, 2);
+        return result;
+    }
+    if (Array.isArray(data.data) && data.data[0] && ('relevance_score' in data.data[0] || 'relevanceScore' in data.data[0] || 'score' in data.data[0])) {
+        result.rawText = JSON.stringify(data.data, null, 2);
+        return result;
+    }
+    if (Array.isArray(data.data) && Array.isArray(data.data[0]?.embedding)) {
         result.rawText = `[Embedding 向量返回：${data.data.length} 条，维度 ${data.data[0].embedding.length}]`;
+        return result;
+    }
+    if (Array.isArray(data.embeddings) && data.embeddings.length > 0) {
+        const firstVec = Array.isArray(data.embeddings[0])
+            ? data.embeddings[0]
+            : (Array.isArray(data.embeddings[0]?.values) ? data.embeddings[0].values : null);
+        if (firstVec) {
+            result.rawText = `[Embedding 向量返回：${data.embeddings.length} 条，维度 ${firstVec.length}]`;
+            return result;
+        }
+    }
+    if (Array.isArray(data.embedding?.values)) {
+        result.rawText = `[Embedding 向量返回：1 条，维度 ${data.embedding.values.length}]`;
         return result;
     }
     if (typeof data.content === 'string') {

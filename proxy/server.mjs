@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 
 import { classifyRequest } from '../core/classify.js';
 import { createSseAccumulator, extractRequestInput, parseJsonResponse, splitInlineThinkBlocks } from '../core/parser.js';
-import { redactText, redactUrl, sanitizeHeaders, sanitizePayload } from '../core/redact.js';
+import { extractRequestSecrets, redactText, redactUrl, sanitizeHeaders, sanitizePayload } from '../core/redact.js';
 import { classifyProxyTarget, resolveUpstreamUrl } from './router.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -105,7 +105,9 @@ function buildExportMarkdown(records) {
     ];
     for (const r of records) {
         const u = r.usage
-            ? `输入 ${r.usage.promptTokens ?? '?'} / 输出 ${r.usage.completionTokens ?? '?'}`
+            ? (r.usage.completionTokens !== undefined
+                ? `输入 ${r.usage.promptTokens ?? '?'} / 输出 ${r.usage.completionTokens}`
+                : `输入 ${r.usage.promptTokens ?? r.usage.totalTokens ?? '?'} Token`)
             : `输入约 ${r.totalInputChars} 字符 / 输出 ${(r.rawReply || '').length} 字符`;
         lines.push(`## #${r.id} [${r.sourceLabel} · ${r.taskLabel}] ${r.model || '(未指定模型)'}`);
         lines.push(`- 时间：${new Date(r.startedAt).toLocaleTimeString()} | 耗时：${(r.durationMs / 1000).toFixed(2)}s | 状态：${r.status} (${r.httpStatus ?? '-'})`);
@@ -399,6 +401,7 @@ export function createProxyServer(options = {}) {
         const shouldCapture = config.enabled && targetCheck.record;
 
         let rec = null;
+        let requestSecrets = [];
         if (shouldCapture) {
             const startedAt = Date.now();
             const bodyText = rawBodyBuf ? rawBodyBuf.toString('utf8') : '';
@@ -408,7 +411,12 @@ export function createProxyServer(options = {}) {
             } catch {
                 parsedBody = null;
             }
-            const sanitizedBody = parsedBody ? sanitizePayload(parsedBody) : null;
+            requestSecrets = extractRequestSecrets({
+                url: resolved.targetUrl,
+                headers: forwardHeaders,
+                parsedBody,
+            });
+            const sanitizedBody = parsedBody ? sanitizePayload(parsedBody, { secrets: requestSecrets }) : null;
             const info = extractRequestInput(sanitizedBody);
             const cls = classifyRequest({
                 url: resolved.targetUrl,
@@ -444,7 +452,7 @@ export function createProxyServer(options = {}) {
                 httpStatus: null,
                 httpStatusText: '',
                 method,
-                url: redactUrl(resolved.targetUrl),
+                url: redactUrl(resolved.targetUrl, requestSecrets),
                 routeMode: resolved.mode,
                 transport: 'local-reverse-proxy',
                 clientHint,
@@ -452,12 +460,12 @@ export function createProxyServer(options = {}) {
                 ...cls,
                 model: modelName,
                 stream: isStreamReq,
-                requestHeaders: sanitizeHeaders(forwardHeaders),
+                requestHeaders: sanitizeHeaders(forwardHeaders, requestSecrets),
                 requestParams: info.params,
                 messages: info.messages,
                 tools: info.tools,
                 totalInputChars: info.totalInputChars,
-                rawRequestBody: sanitizedBody ?? redactText(bodyText),
+                rawRequestBody: sanitizedBody ?? redactText(bodyText, requestSecrets),
                 rawReply: '',
                 cleanReply: '',
                 reasoning: '',
@@ -494,7 +502,7 @@ export function createProxyServer(options = {}) {
                 rec.status = isAbort ? 'aborted' : 'error';
                 rec.finishedAt = finishedAt;
                 rec.durationMs = finishedAt - rec.startedAt;
-                rec.errorMessage = redactText(`上游连接失败: ${err instanceof Error ? err.message : String(err)}`);
+                rec.errorMessage = redactText(`上游连接失败: ${err instanceof Error ? err.message : String(err)}`, requestSecrets);
                 broadcast('record', rec);
                 appendPersistedRecord(rec);
             }
@@ -535,7 +543,7 @@ export function createProxyServer(options = {}) {
                 rec.finishedAt = Date.now();
                 rec.durationMs = rec.finishedAt - rec.startedAt;
                 rec.responseContentType = contentType;
-                rec.responseHeaders = sanitizeHeaders(respHeadersSanitized);
+                rec.responseHeaders = sanitizeHeaders(respHeadersSanitized, requestSecrets);
                 broadcast('record', rec);
                 appendPersistedRecord(rec);
             }
@@ -547,7 +555,7 @@ export function createProxyServer(options = {}) {
         const decoder = new TextDecoder();
         const sseAcc = isSse && rec ? createSseAccumulator() : null;
         let rawTextBuf = '';
-        const MAX_RAW_CHARS = 250000;
+        const MAX_RAW_CHARS = isSse ? 250000 : 4 * 1024 * 1024;
         let lastBroadcast = 0;
 
         try {
@@ -570,8 +578,8 @@ export function createProxyServer(options = {}) {
                         lastBroadcast = now;
                         const snap = sseAcc.peek();
                         rec.durationMs = now - rec.startedAt;
-                        rec.rawReply = redactText(snap.rawText);
-                        rec.reasoning = redactText(snap.reasoning);
+                        rec.rawReply = redactText(snap.rawText, requestSecrets);
+                        rec.reasoning = redactText(snap.reasoning, requestSecrets);
                         rec.sseChunkCount = snap.chunkCount;
                         broadcast('record', rec);
                     }
@@ -588,7 +596,7 @@ export function createProxyServer(options = {}) {
                 rec.httpStatusText = upstreamRes.statusText || '';
                 rec.finishedAt = finishedAt;
                 rec.durationMs = finishedAt - rec.startedAt;
-                rec.errorMessage = redactText(`流式传输中断: ${streamErr instanceof Error ? streamErr.message : String(streamErr)}`);
+                rec.errorMessage = redactText(`流式传输中断: ${streamErr instanceof Error ? streamErr.message : String(streamErr)}`, requestSecrets);
                 broadcast('record', rec);
                 appendPersistedRecord(rec);
             }
@@ -609,20 +617,20 @@ export function createProxyServer(options = {}) {
         rec.finishedAt = finishedAt;
         rec.durationMs = finishedAt - rec.startedAt;
         rec.responseContentType = contentType;
-        rec.responseHeaders = sanitizeHeaders(respHeadersSanitized);
+        rec.responseHeaders = sanitizeHeaders(respHeadersSanitized, requestSecrets);
 
         if (sseAcc) {
             const final = sseAcc.finish();
             const split = splitInlineThinkBlocks(final.rawText, final.reasoning);
             rec.status = upstreamRes.ok && !final.errorMessage ? 'success' : 'error';
-            rec.rawReply = redactText(final.rawText);
-            rec.cleanReply = redactText(split.contentWithoutThink);
-            rec.reasoning = redactText(split.reasoning);
-            rec.toolCalls = sanitizePayload(final.toolCalls);
+            rec.rawReply = redactText(final.rawText, requestSecrets);
+            rec.cleanReply = redactText(split.contentWithoutThink, requestSecrets);
+            rec.reasoning = redactText(split.reasoning, requestSecrets);
+            rec.toolCalls = sanitizePayload(final.toolCalls, { secrets: requestSecrets });
             rec.usage = final.usage;
             rec.finishReason = final.finishReason;
-            rec.errorMessage = redactText(final.errorMessage || (!upstreamRes.ok ? `HTTP ${upstreamRes.status} ${upstreamRes.statusText}` : ''));
-            rec.rawResponsePreview = redactText(rawTextBuf);
+            rec.errorMessage = redactText(final.errorMessage || (!upstreamRes.ok ? `HTTP ${upstreamRes.status} ${upstreamRes.statusText}` : ''), requestSecrets);
+            rec.rawResponsePreview = redactText(rawTextBuf, requestSecrets);
             rec.sseChunkCount = final.chunkCount;
         } else {
             let parsedJson = null;
@@ -632,19 +640,19 @@ export function createProxyServer(options = {}) {
                 parsedJson = null;
             }
             if (parsedJson && typeof parsedJson === 'object') {
-                const parsed = parseJsonResponse(parsedJson);
+                const parsed = parseJsonResponse(parsedJson, { ok: upstreamRes.ok });
                 const split = splitInlineThinkBlocks(parsed.rawText, parsed.reasoning);
                 rec.status = upstreamRes.ok && !parsed.errorMessage ? 'success' : 'error';
-                rec.rawReply = redactText(parsed.rawText);
-                rec.cleanReply = redactText(split.contentWithoutThink);
-                rec.reasoning = redactText(split.reasoning);
-                rec.toolCalls = sanitizePayload(parsed.toolCalls);
+                rec.rawReply = redactText(parsed.rawText, requestSecrets);
+                rec.cleanReply = redactText(split.contentWithoutThink, requestSecrets);
+                rec.reasoning = redactText(split.reasoning, requestSecrets);
+                rec.toolCalls = sanitizePayload(parsed.toolCalls, { secrets: requestSecrets });
                 rec.usage = parsed.usage;
                 rec.finishReason = parsed.finishReason;
-                rec.errorMessage = redactText(parsed.errorMessage || (!upstreamRes.ok ? `HTTP ${upstreamRes.status} ${upstreamRes.statusText}` : ''));
-                rec.rawResponsePreview = JSON.stringify(sanitizePayload(parsedJson), null, 2);
+                rec.errorMessage = redactText(parsed.errorMessage || (!upstreamRes.ok ? `HTTP ${upstreamRes.status} ${upstreamRes.statusText}` : ''), requestSecrets);
+                rec.rawResponsePreview = JSON.stringify(sanitizePayload(parsedJson, { secrets: requestSecrets }), null, 2);
             } else {
-                const safeText = redactText(rawTextBuf);
+                const safeText = redactText(rawTextBuf, requestSecrets);
                 rec.status = upstreamRes.ok ? 'success' : 'error';
                 rec.rawReply = upstreamRes.ok ? safeText : '';
                 rec.cleanReply = upstreamRes.ok ? safeText : '';

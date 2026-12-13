@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { redactText, redactUrl, sanitizeHeaders, sanitizePayload } from '../core/redact.js';
+import { extractRequestSecrets, redactText, redactUrl, sanitizeHeaders, sanitizePayload } from '../core/redact.js';
 import { ACU_INTERNAL_FETCH_SYMBOL, classifyRequest, matchAiEndpoint } from '../core/classify.js';
 import { createSseAccumulator, detectServerTransformHints, extractRequestInput, parseJsonResponse, splitInlineThinkBlocks } from '../core/parser.js';
 import { createTrafficStore } from '../core/interceptor.js';
@@ -19,47 +19,95 @@ function makeSseResponse(chunks, contentType = 'text/event-stream; charset=utf-8
     return new Response(stream, { status, headers: { 'Content-Type': contentType } });
 }
 
-test('redact: 彻底脱敏所有常见 Key、Header、URL 参数与 custom_include_headers', () => {
+test('redact: 按凭证类型（不依赖前缀）彻底脱敏 Header、URL、JSON 字段、上下文文本、请求级回显并折叠大图与向量数组', () => {
+    // 1. Header 按语义类型脱敏（任意自定义前缀、无前缀、UUID 均可脱敏，且不误伤 idempotency-key）
     const safeHeaders = sanitizeHeaders({
-        Authorization: 'Bearer sk-proj-1234567890abcdef',
-        'x-api-key': 'sk-demo-secret99999999',
-        'x-goog-api-key': 'AIzaSyD1234567890abcdefghij12345',
+        Authorization: 'Bearer customRelayToken_9f8e7d6c',
+        'x-api-key': '550e8400-e29b-41d4-a716-446655440000',
+        'x-goog-api-key': 'any-custom-provider-value-1234',
+        'x-siliconflow-key': 'arbitraryKeyWithoutPrefix999',
+        'ocp-apim-subscription-key': 'sub-key-abcdef123456',
+        'idempotency-key': 'req-idem-001',
         'Content-Type': 'application/json',
     });
     assert.equal(safeHeaders.Authorization, '[REDACTED]');
     assert.equal(safeHeaders['x-api-key'], '[REDACTED]');
     assert.equal(safeHeaders['x-goog-api-key'], '[REDACTED]');
+    assert.equal(safeHeaders['x-siliconflow-key'], '[REDACTED]');
+    assert.equal(safeHeaders['ocp-apim-subscription-key'], '[REDACTED]');
+    assert.equal(safeHeaders['idempotency-key'], 'req-idem-001');
     assert.equal(safeHeaders['Content-Type'], 'application/json');
 
+    // 2. URL 按参数类型脱敏（含任意无前缀 key / signature 及内嵌账密，同时保留目标域名）
     assert.equal(
-        redactUrl('https://user:pass@proxy.example.com/v1/models:generateContent?key=AIzaSyD1234567890abcdefghij12345'),
-        'https://REDACTED@proxy.example.com/v1/models:generateContent?key=%5BREDACTED%5D',
+        redactUrl('https://user:pass@proxy.example.com/v1/models:generateContent?key=plainRelaySecret888&signature=sig123456789&alt=sse'),
+        'https://REDACTED@proxy.example.com/v1/models:generateContent?key=%5BREDACTED%5D&signature=%5BREDACTED%5D&alt=sse',
     );
 
+    // 3. JSON 字段按类型与父对象上下文脱敏，绝不误伤 max_tokens / prompt_tokens 或普通业务 key
     const payload = sanitizePayload({
         chat_completion_source: 'custom',
         custom_url: 'https://user:pass@proxy.example.com/v1',
-        proxy_password: 'sk-super-secret-password',
-        custom_include_headers: JSON.stringify({ Authorization: 'Bearer sk-9876543210abcdef', 'X-Trace': 'ok' }),
-        messages: [{ role: 'user', content: 'leak test Bearer sk-abcdef1234567890' }],
+        proxy_password: 'arbitrary-password-001',
+        embeddingApiKey: 'cr_arbitrary_embed_secret_999',
+        rerank_key: 'noPrefixRerankSecret777',
+        api_keys: ['keyOne123456', 'keyTwo654321'],
+        embeddingApi: { provider: 'siliconflow', url: 'https://relay.example.com/v1', key: 'anyPrefixRelaySecret12345' },
+        characterStat: { key: 'HP', value: 100 },
+        max_tokens: 4096,
+        usage: { prompt_tokens: 1200, completion_tokens: 300, total_tokens: 1500 },
+        custom_include_headers: JSON.stringify({ Authorization: 'Bearer relay-secret-987654', 'X-Trace': 'ok' }),
+        messages: [{ role: 'user', content: 'leak test Bearer customToken1234567890' }],
     });
 
     assert.equal(payload.proxy_password, '[REDACTED]');
+    assert.equal(payload.embeddingApiKey, '[REDACTED]');
+    assert.equal(payload.rerank_key, '[REDACTED]');
+    assert.deepEqual(payload.api_keys, ['[REDACTED]', '[REDACTED]']);
+    assert.equal(payload.embeddingApi.key, '[REDACTED]');
+    assert.equal(payload.characterStat.key, 'HP');
+    assert.equal(payload.max_tokens, 4096);
+    assert.equal(payload.usage.total_tokens, 1500);
     assert.equal(payload.custom_url, 'https://REDACTED@proxy.example.com/v1');
-    assert.ok(!payload.custom_include_headers.includes('sk-9876543210abcdef'));
+    assert.ok(!payload.custom_include_headers.includes('relay-secret-987654'));
     assert.ok(payload.custom_include_headers.includes('[REDACTED]'));
-    assert.ok(!payload.messages[0].content.includes('sk-abcdef1234567890'));
-    assert.ok(!redactText('AIzaSyD1234567890abcdefghij12345').includes('AIza'));
+    assert.ok(!payload.messages[0].content.includes('customToken1234567890'));
 
-    // 超长内联 base64 图片在 sanitizePayload 层即折叠，避免 rawRequestBody 与导出膨胀数 MB
+    // 4. 自由文本按上下文/结构类型脱敏（鉴权语法、报错回显、URL参数、JWT、PEM私钥），不依赖厂商前缀
+    const errText = redactText('Incorrect API key provided: arbitrary_key_value_998877. Please check api_key=anotherSecret123 or https://api.example.com/v1?key=querySecret456');
+    assert.ok(!errText.includes('arbitrary_key_value_998877'));
+    assert.ok(!errText.includes('anotherSecret123'));
+    assert.ok(!errText.includes('querySecret456'));
+
+    const jwtText = redactText('token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c');
+    assert.ok(!jwtText.includes('eyJhbGci'));
+
+    const pemText = redactText('-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END PRIVATE KEY-----');
+    assert.equal(pemText, '[REDACTED_PRIVATE_KEY]');
+
+    // 5. 请求级动态凭证提取：即便上游报错裸回显完全无前缀、无标签的密钥也能彻底抹除
+    const reqSecrets = extractRequestSecrets({
+        url: 'https://relay.example.com/v1/embeddings?auth=urlAuthSecret999',
+        headers: { Authorization: 'Bearer weirdNoPrefixSecret2026' },
+        parsedBody: { embeddingApi: { url: 'https://relay.example.com/v1', key: 'bodyKeySecret777' } },
+    });
+    const scrubbedErr = redactText('Account weirdNoPrefixSecret2026 expired; fallback bodyKeySecret777 denied', reqSecrets);
+    assert.ok(!scrubbedErr.includes('weirdNoPrefixSecret2026'));
+    assert.ok(!scrubbedErr.includes('bodyKeySecret777'));
+
+    // 6. 超长内联 base64 图片与高维 Embedding 浮点数组在 sanitizePayload 层自动折叠
     const bigPng = `data:image/png;base64,${'A'.repeat(20000)}`;
-    const imgPayload = sanitizePayload({
+    const vec1024 = Array.from({ length: 1024 }, (_, i) => Number(((i % 10) * 0.01 - 0.05).toFixed(6)));
+    const heavyPayload = sanitizePayload({
         messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: bigPng } }] }],
         contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'image/png', data: 'B'.repeat(20000) } }] }],
+        data: [{ object: 'embedding', index: 0, embedding: vec1024 }],
     });
-    assert.ok(imgPayload.messages[0].content[0].image_url.url.includes('[已折叠'));
-    assert.ok(imgPayload.messages[0].content[0].image_url.url.length < 120);
-    assert.ok(imgPayload.contents[0].parts[0].inlineData.data.includes('[已折叠'));
+    assert.ok(heavyPayload.messages[0].content[0].image_url.url.includes('[已折叠'));
+    assert.ok(heavyPayload.messages[0].content[0].image_url.url.length < 120);
+    assert.ok(heavyPayload.contents[0].parts[0].inlineData.data.includes('[已折叠'));
+    assert.equal(typeof heavyPayload.data[0].embedding, 'string');
+    assert.ok(heavyPayload.data[0].embedding.includes('向量数组已折叠：1024 维'));
 });
 
 test('parser: Chat Completions / Messages / Responses / Gemini 多协议流式与非流式还原', () => {
@@ -697,6 +745,28 @@ test('classify & match: 正确匹配各类端点与忽略无关请求', () => {
     assert.equal(lwbProxyAnchor.sourceId, 'xiaobaix');
     assert.equal(lwbProxyAnchor.taskLabel, '小白X-锚点提取');
 
+    const lwbL0Probe = classifyRequest({
+        url: 'https://api.siliconflow.cn/v1/chat/completions',
+        kind: 'chat',
+        transport: 'direct-external',
+        payload: {
+            model: 'Qwen/Qwen3-8B',
+            enable_thinking: false,
+            stream: false,
+            messages: [
+                { role: 'system', content: '你是一个测试助手。请只输出 OK。' },
+                { role: 'user', content: '只输出 OK' },
+            ],
+        },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:307:27)',
+            'at testL0Service (http://127.0.0.1:8000/scripts/extensions/third-party/LittleWhiteBox/dist/shared/story-summary-BOiMS-29.js:1:200)',
+        ],
+    });
+    assert.equal(lwbL0Probe.sourceId, 'xiaobaix');
+    assert.equal(lwbL0Probe.taskLabel, '小白X-锚点连通测试');
+
     // 回归测试 18：通过小白X 前端渲染的互动选项按钮触发主对话（或主对话穿过小白X observer），绝不能误判为小白X
     const mainTriggeredByLwbIframeOption = classifyRequest({
         url: '/api/backends/chat-completions/generate',
@@ -857,4 +927,98 @@ test('interceptor: SSE 收完 [DONE] 或 finish_reason 后上游包装层触发 
     assert.equal(rec.errorMessage, '');
     assert.equal(rec.rawReply, '完整正文');
     assert.equal(rec.usage.promptTokens, 100);
+});
+
+test('interceptor: 硅基流动 Embedding/Rerank 解析、1024维向量折叠与无前缀密钥报错回显脱敏', async () => {
+    const vec1024 = Array.from({ length: 1024 }, (_, i) => Number((Math.sin(i) * 0.1).toFixed(6)));
+    const arbitraryKey = 'customRelayKey_NoStandardPrefix_20261214';
+    const mockHost = {
+        location: { href: 'http://127.0.0.1:8000/', origin: 'http://127.0.0.1:8000' },
+        fetch: async (input) => {
+            const url = typeof input === 'string' ? input : input.url;
+            if (url.endsWith('/embeddings')) {
+                return new Response(JSON.stringify({
+                    object: 'list',
+                    model: 'BAAI/bge-m3',
+                    data: [
+                        { object: 'embedding', index: 0, embedding: vec1024 },
+                        { object: 'embedding', index: 1, embedding: vec1024 },
+                    ],
+                    usage: { prompt_tokens: 42, total_tokens: 42 },
+                }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+            }
+            if (url.endsWith('/rerank')) {
+                return new Response(JSON.stringify({
+                    id: 'rerank-1',
+                    results: [
+                        { index: 1, relevance_score: 0.945 },
+                        { index: 0, relevance_score: 0.215 },
+                    ],
+                    meta: { tokens: { input_tokens: 128, output_tokens: 0 } },
+                }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+            }
+            return new Response(JSON.stringify({
+                error: { message: `Account ${arbitraryKey} quota exceeded` },
+            }), { status: 429, headers: { 'Content-Type': 'application/json' } });
+        },
+    };
+
+    const store = createTrafficStore({ maxRecords: 10 });
+    store.install(mockHost);
+
+    // 1. Embedding
+    const embResp = await mockHost.fetch('https://api.siliconflow.cn/v1/embeddings', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${arbitraryKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'BAAI/bge-m3', input: ['片段一', '片段二'] }),
+    });
+    const embJson = await embResp.json();
+    assert.equal(embJson.data[0].embedding.length, 1024);
+
+    // 2. Rerank
+    const rrResp = await mockHost.fetch('https://api.siliconflow.cn/v1/rerank', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${arbitraryKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'BAAI/bge-reranker-v2-m3', query: '王都危机', documents: ['文档A', '文档B'], top_n: 2, return_documents: false }),
+    });
+    await rrResp.json();
+
+    // 3. 429 裸回显无前缀 Key 的错误响应
+    const errResp = await mockHost.fetch('https://api.siliconflow.cn/v1/chat/completions', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${arbitraryKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'Qwen/Qwen3-8B', enable_thinking: false, messages: [{ role: 'user', content: 'test' }] }),
+    });
+    await errResp.json();
+    await new Promise(r => setTimeout(r, 40));
+
+    const [recErr, recRr, recEmb] = store.getRecords();
+    assert.equal(recEmb.kind, 'embedding');
+    assert.equal(recEmb.rawReply, '[Embedding 向量返回：2 条，维度 1024]');
+    assert.equal(recEmb.usage.promptTokens, 42);
+    assert.ok(recEmb.rawResponsePreview.includes('向量数组已折叠：1024 维'));
+    assert.ok(recEmb.rawResponsePreview.length < 1500);
+
+    assert.equal(recRr.kind, 'rerank');
+    assert.equal(recRr.usage.promptTokens, 128);
+    assert.equal(recRr.requestParams.top_n, 2);
+    assert.ok(recRr.rawReply.includes('0.945'));
+
+    assert.equal(recErr.status, 'error');
+    assert.equal(recErr.httpStatus, 429);
+    assert.ok(!recErr.errorMessage.includes(arbitraryKey));
+    assert.ok(recErr.errorMessage.includes('[REDACTED_SECRET]'));
+    assert.ok(!recErr.rawResponsePreview.includes(arbitraryKey));
+
+    // 4. 硅基流动等顶层 { code, message, data: null } 非 2xx 错误体完整提取（不再只显示空洞的 "HTTP 402"）
+    const sf402 = parseJsonResponse(
+        { code: 30001, message: 'Sorry, your account balance is insufficient', data: null },
+        { ok: false },
+    );
+    assert.equal(sf402.errorMessage, '[30001] Sorry, your account balance is insufficient');
+
+    const safeJson = store.buildSafeExportJson();
+    const safeMd = store.buildSafeExportMarkdown();
+    assert.ok(!safeJson.includes(arbitraryKey));
+    assert.ok(!safeMd.includes(arbitraryKey));
 });

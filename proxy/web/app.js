@@ -184,7 +184,9 @@ function renderList() {
                     ? '<span class="status st-abort">已中止</span>'
                     : `<span class="status st-err">失败 ${r.httpStatus || ''}</span>`;
         const usageStr = r.usage
-            ? `↑${(r.usage.promptTokens ?? 0).toLocaleString()} ↓${(r.usage.completionTokens ?? 0).toLocaleString()}`
+            ? (r.usage.completionTokens !== undefined
+                ? `↑${(r.usage.promptTokens ?? 0).toLocaleString()} ↓${r.usage.completionTokens.toLocaleString()}`
+                : `↑${(r.usage.promptTokens ?? r.usage.totalTokens ?? 0).toLocaleString()}`)
             : `入${formatChars(r.totalInputChars)} · 出${formatChars((r.rawReply || '').length)}`;
         return `
             <div class="item ${active}" data-id="${r.id}">
@@ -361,7 +363,9 @@ function renderDetail() {
     }
 
     const usageBadge = r.usage
-        ? `Token: ↑${(r.usage.promptTokens ?? '?').toLocaleString()} / ↓${(r.usage.completionTokens ?? '?').toLocaleString()}`
+        ? (r.usage.completionTokens !== undefined
+            ? `Token: ↑${(r.usage.promptTokens ?? '?').toLocaleString()} / ↓${r.usage.completionTokens.toLocaleString()}`
+            : `Token: ↑${(r.usage.promptTokens ?? r.usage.totalTokens ?? '?').toLocaleString()}`)
         : `入 ${formatChars(r.totalInputChars || 0)} · 出 ${formatChars((r.rawReply || '').length)}`;
 
     let bodyHtml = '';

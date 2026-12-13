@@ -391,7 +391,9 @@ export function createInspectorUI(store, options = {}) {
                         : `<span class="stti-status stti-st-err">失败 ${r.httpStatus || ''}</span>`;
             const outChars = r.rawReply.length + getToolCallsCharCount(r.toolCalls);
             const usageStr = r.usage
-                ? `↑${(r.usage.promptTokens ?? 0).toLocaleString()} ↓${(r.usage.completionTokens ?? 0).toLocaleString()}`
+                ? (r.usage.completionTokens !== undefined
+                    ? `↑${(r.usage.promptTokens ?? 0).toLocaleString()} ↓${r.usage.completionTokens.toLocaleString()}`
+                    : `↑${(r.usage.promptTokens ?? r.usage.totalTokens ?? 0).toLocaleString()}`)
                 : `入${formatChars(r.totalInputChars)} · 出${formatChars(outChars)}`;
 
             return `
@@ -657,7 +659,9 @@ export function createInspectorUI(store, options = {}) {
 
         const outChars = r.rawReply.length + getToolCallsCharCount(r.toolCalls);
         const usageBadge = r.usage
-            ? `Token: ↑${(r.usage.promptTokens ?? '?').toLocaleString()} / ↓${(r.usage.completionTokens ?? '?').toLocaleString()}${r.usage.reasoningTokens ? ` (思考 ${r.usage.reasoningTokens})` : ''}`
+            ? (r.usage.completionTokens !== undefined
+                ? `Token: ↑${(r.usage.promptTokens ?? '?').toLocaleString()} / ↓${r.usage.completionTokens.toLocaleString()}${r.usage.reasoningTokens ? ` (思考 ${r.usage.reasoningTokens})` : ''}`
+                : `Token: ↑${(r.usage.promptTokens ?? r.usage.totalTokens ?? '?').toLocaleString()}`)
             : `输入 ${formatChars(r.totalInputChars)} · 输出 ${formatChars(outChars)}`;
 
         let tabContent = '';

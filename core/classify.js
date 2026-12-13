@@ -305,10 +305,14 @@ export function classifyRequest(ctx) {
     const hasTurnTools = toolNames.some(name => /^turn_\d+/i.test(name));
 
     // 1. 龙血玄黄·数据库 (AlbusKen/shujuku)
-    if (isAcuSymbol || hasTurnTools || origin.isAcuOrigin) {
+    const isAcuCrossfireProxy =
+        (kind === 'rerank' && typeof payload?.instruction === 'string' && /纪要条目|交火/.test(payload.instruction)) ||
+        /交火模式纪要索引召回/.test(sample);
+    if (isAcuSymbol || hasTurnTools || origin.isAcuOrigin || isAcuCrossfireProxy) {
         let taskLabel = '数据库请求';
         if (kind === 'embedding') taskLabel = '数据库-向量嵌入';
         else if (kind === 'rerank') taskLabel = '数据库-重排';
+        else if (/交火模式纪要索引召回|交火关键词/.test(sample)) taskLabel = '数据库-交火关键词';
         else if (hasTurnTools) taskLabel = '数据库-上下文工具传输';
         else if (/填表|tableEdit|insertRow|updateRow|deleteRow|数据库/i.test(sample) || toolNames.some(n => /table|row|sql|db|update/i.test(n))) {
             taskLabel = '数据库-填表/更新';
@@ -370,6 +374,8 @@ export function classifyRequest(ctx) {
             taskLabel = '小白X-向量嵌入';
         } else if (kind === 'rerank') {
             taskLabel = '小白X-记忆重排';
+        } else if (firstSystem.includes('你是一个测试助手。请只输出 OK')) {
+            taskLabel = '小白X-锚点连通测试';
         } else if (isLwbAnchorPrompt || /atom-extraction|anchor/i.test(hint)) {
             taskLabel = '小白X-锚点提取';
         } else if (/novel-draw|\/draw\//i.test(hint)) {

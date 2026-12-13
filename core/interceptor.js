@@ -14,7 +14,7 @@
 
 import { classifyRequest, matchAiEndpoint } from './classify.js';
 import { createSseAccumulator, detectServerTransformHints, extractRequestInput, parseJsonResponse, splitInlineThinkBlocks } from './parser.js';
-import { redactText, redactUrl, sanitizeHeaders, sanitizePayload } from './redact.js';
+import { extractRequestSecrets, redactText, redactUrl, sanitizeHeaders, sanitizePayload } from './redact.js';
 
 export const INSPECTOR_MARKER = Symbol.for('norocos.st-traffic-inspector.fetch-wrapper');
 
@@ -107,8 +107,9 @@ export function createTrafficStore(initialOptions = {}) {
      * @param {any} rec
      * @param {Response} clonedResp
      * @param {AbortSignal | null} [requestSignal]
+     * @param {Iterable<string> | null} [requestSecrets]
      */
-    async function consumeClonedResponse(rec, clonedResp, requestSignal = null) {
+    async function consumeClonedResponse(rec, clonedResp, requestSignal = null, requestSecrets = null) {
         const contentType = String(clonedResp.headers?.get?.('content-type') || '');
         const isSse = /text\/event-stream/i.test(contentType) || (rec.stream && clonedResp.ok && !/application\/json/i.test(contentType));
         let sseAcc = null;
@@ -140,9 +141,9 @@ export function createTrafficStore(initialOptions = {}) {
                         lastNotify = now;
                         updateRecord(rec, {
                             durationMs: now - rec.startedAt,
-                            rawReply: redactText(snapNow.rawText),
-                            reasoning: redactText(snapNow.reasoning),
-                            toolCalls: sanitizePayload(snapNow.toolCalls),
+                            rawReply: redactText(snapNow.rawText, requestSecrets),
+                            reasoning: redactText(snapNow.reasoning, requestSecrets),
+                            toolCalls: sanitizePayload(snapNow.toolCalls, { secrets: requestSecrets }),
                             sseChunkCount: snapNow.chunkCount,
                         });
                     }
@@ -161,14 +162,14 @@ export function createTrafficStore(initialOptions = {}) {
                     finishedAt,
                     durationMs: finishedAt - rec.startedAt,
                     responseContentType: contentType,
-                    rawReply: redactText(final.rawText),
-                    cleanReply: redactText(split.contentWithoutThink),
-                    reasoning: redactText(split.reasoning),
-                    toolCalls: sanitizePayload(final.toolCalls),
+                    rawReply: redactText(final.rawText, requestSecrets),
+                    cleanReply: redactText(split.contentWithoutThink, requestSecrets),
+                    reasoning: redactText(split.reasoning, requestSecrets),
+                    toolCalls: sanitizePayload(final.toolCalls, { secrets: requestSecrets }),
                     usage: final.usage,
                     finishReason: final.finishReason,
-                    errorMessage: redactText(final.errorMessage || (!clonedResp.ok ? `HTTP ${clonedResp.status} ${clonedResp.statusText}` : '')),
-                    rawResponsePreview: redactText(sseRawSample),
+                    errorMessage: redactText(final.errorMessage || (!clonedResp.ok ? `HTTP ${clonedResp.status} ${clonedResp.statusText}` : ''), requestSecrets),
+                    rawResponsePreview: redactText(sseRawSample, requestSecrets),
                     sseChunkCount: final.chunkCount,
                 });
                 return;
@@ -185,7 +186,7 @@ export function createTrafficStore(initialOptions = {}) {
             }
 
             if (parsedJson && typeof parsedJson === 'object') {
-                const parsed = parseJsonResponse(parsedJson);
+                const parsed = parseJsonResponse(parsedJson, { ok: clonedResp.ok });
                 const split = splitInlineThinkBlocks(parsed.rawText, parsed.reasoning);
                 updateRecord(rec, {
                     status: clonedResp.ok && !parsed.errorMessage ? 'success' : 'error',
@@ -194,17 +195,17 @@ export function createTrafficStore(initialOptions = {}) {
                     finishedAt,
                     durationMs: finishedAt - rec.startedAt,
                     responseContentType: contentType,
-                    rawReply: redactText(parsed.rawText),
-                    cleanReply: redactText(split.contentWithoutThink),
-                    reasoning: redactText(split.reasoning),
-                    toolCalls: sanitizePayload(parsed.toolCalls),
+                    rawReply: redactText(parsed.rawText, requestSecrets),
+                    cleanReply: redactText(split.contentWithoutThink, requestSecrets),
+                    reasoning: redactText(split.reasoning, requestSecrets),
+                    toolCalls: sanitizePayload(parsed.toolCalls, { secrets: requestSecrets }),
                     usage: parsed.usage,
                     finishReason: parsed.finishReason,
-                    errorMessage: redactText(parsed.errorMessage || (!clonedResp.ok ? `HTTP ${clonedResp.status} ${clonedResp.statusText}` : '')),
-                    rawResponsePreview: JSON.stringify(sanitizePayload(parsedJson), null, 2),
+                    errorMessage: redactText(parsed.errorMessage || (!clonedResp.ok ? `HTTP ${clonedResp.status} ${clonedResp.statusText}` : ''), requestSecrets),
+                    rawResponsePreview: JSON.stringify(sanitizePayload(parsedJson, { secrets: requestSecrets }), null, 2),
                 });
             } else {
-                const safeText = redactText(text);
+                const safeText = redactText(text, requestSecrets);
                 updateRecord(rec, {
                     status: clonedResp.ok ? 'success' : 'error',
                     httpStatus: clonedResp.status,
@@ -241,13 +242,13 @@ export function createTrafficStore(initialOptions = {}) {
                     completedBeforeAbort = true;
                 }
                 Object.assign(partialPatch, {
-                    rawReply: redactText(partial.rawText),
-                    cleanReply: redactText(split.contentWithoutThink),
-                    reasoning: redactText(split.reasoning),
-                    toolCalls: sanitizePayload(partial.toolCalls),
+                    rawReply: redactText(partial.rawText, requestSecrets),
+                    cleanReply: redactText(split.contentWithoutThink, requestSecrets),
+                    reasoning: redactText(split.reasoning, requestSecrets),
+                    toolCalls: sanitizePayload(partial.toolCalls, { secrets: requestSecrets }),
                     usage: partial.usage,
                     finishReason: partial.finishReason,
-                    rawResponsePreview: redactText(sseRawSample),
+                    rawResponsePreview: redactText(sseRawSample, requestSecrets),
                     sseChunkCount: partial.chunkCount,
                 });
             }
@@ -259,7 +260,7 @@ export function createTrafficStore(initialOptions = {}) {
                 responseContentType: contentType,
                 finishedAt,
                 durationMs: finishedAt - rec.startedAt,
-                errorMessage: completedBeforeAbort ? '' : redactText(isAbort ? errMsg : `旁路读取响应异常: ${errMsg}`),
+                errorMessage: completedBeforeAbort ? '' : redactText(isAbort ? errMsg : `旁路读取响应异常: ${errMsg}`, requestSecrets),
             });
         }
     }
@@ -306,11 +307,11 @@ export function createTrafficStore(initialOptions = {}) {
             const startedAt = Date.now();
             const stack = captureCallerStack(24);
 
-            const reqHeaders = sanitizeHeaders(
-                init?.headers !== undefined
-                    ? init.headers
-                    : (input && typeof input === 'object' ? input.headers : undefined),
-            );
+            const rawHeaders = init?.headers !== undefined
+                ? init.headers
+                : (input && typeof input === 'object' ? input.headers : undefined);
+            const requestSecretSet = new Set(extractRequestSecrets({ url: rawUrl, headers: rawHeaders }));
+            const reqHeaders = sanitizeHeaders(rawHeaders, requestSecretSet);
 
             // 在透传前克隆 body 读取任务（绝不修改原 input/init）
             const bodyReadPromise = readRequestBodyText(input, init);
@@ -324,7 +325,7 @@ export function createTrafficStore(initialOptions = {}) {
                 httpStatus: null,
                 httpStatusText: '',
                 method,
-                url: redactUrl(rawUrl),
+                url: redactUrl(rawUrl, requestSecretSet),
                 transport: matched.transport,
                 kind: matched.kind,
                 sourceId: 'main',
@@ -365,7 +366,12 @@ export function createTrafficStore(initialOptions = {}) {
                 } catch {
                     parsed = null;
                 }
-                const sanitized = parsed ? sanitizePayload(parsed) : null;
+                if (parsed) {
+                    for (const s of extractRequestSecrets({ parsedBody: parsed })) {
+                        requestSecretSet.add(s);
+                    }
+                }
+                const sanitized = parsed ? sanitizePayload(parsed, { secrets: requestSecretSet }) : null;
                 const info = extractRequestInput(sanitized);
                 const serverTransformHints = detectServerTransformHints(sanitized, matched.transport);
                 const cls = classifyRequest({
@@ -387,7 +393,7 @@ export function createTrafficStore(initialOptions = {}) {
                     customIncludeBody: info.customIncludeBody,
                     customExcludeBody: info.customExcludeBody,
                     serverTransformHints,
-                    rawRequestBody: sanitized ?? redactText(bodyText),
+                    rawRequestBody: sanitized ?? redactText(bodyText, requestSecretSet),
                 });
             }).catch(() => {});
 
@@ -400,7 +406,7 @@ export function createTrafficStore(initialOptions = {}) {
                     status: 'error',
                     finishedAt,
                     durationMs: finishedAt - startedAt,
-                    errorMessage: redactText(syncErr instanceof Error ? syncErr.message : String(syncErr)),
+                    errorMessage: redactText(syncErr instanceof Error ? syncErr.message : String(syncErr), requestSecretSet),
                 });
                 throw syncErr;
             }
@@ -412,7 +418,7 @@ export function createTrafficStore(initialOptions = {}) {
                     try {
                         if (response && typeof response.clone === 'function') {
                             const cloned = response.clone();
-                            void consumeClonedResponse(rec, cloned, requestSignal);
+                            void consumeClonedResponse(rec, cloned, requestSignal, requestSecretSet);
                         }
                     } catch (cloneErr) {
                         console.warn('[ST-Traffic-Inspector] clone response failed:', cloneErr);
@@ -426,7 +432,7 @@ export function createTrafficStore(initialOptions = {}) {
                         status: isAbort ? 'aborted' : 'error',
                         finishedAt,
                         durationMs: finishedAt - startedAt,
-                        errorMessage: redactText(err instanceof Error ? `${err.name}: ${err.message}` : String(err)),
+                        errorMessage: redactText(err instanceof Error ? `${err.name}: ${err.message}` : String(err), requestSecretSet),
                     });
                     throw err;
                 },
@@ -504,7 +510,9 @@ export function createTrafficStore(initialOptions = {}) {
 
         for (const r of subset) {
             const u = r.usage
-                ? `输入 ${r.usage.promptTokens ?? '?'} / 输出 ${r.usage.completionTokens ?? '?'}`
+                ? (r.usage.completionTokens !== undefined
+                    ? `输入 ${r.usage.promptTokens ?? '?'} / 输出 ${r.usage.completionTokens}`
+                    : `输入 ${r.usage.promptTokens ?? r.usage.totalTokens ?? '?'} Token`)
                 : `输入约 ${r.totalInputChars} 字符 / 输出 ${r.rawReply.length} 字符`;
             lines.push(`## #${r.id} [${r.sourceLabel} · ${r.taskLabel}] ${r.model || '(未指定模型)'}`);
             lines.push(`- 时间：${new Date(r.startedAt).toLocaleTimeString()} | 耗时：${(r.durationMs / 1000).toFixed(2)}s | 状态：${r.status} (${r.httpStatus ?? '-'})`);
