@@ -264,10 +264,70 @@ test('classify & match: 正确匹配各类端点与忽略无关请求', () => {
         transport: 'tavern-backend',
         payload: { messages: [{ role: 'system', content: 'INTENT: 检索记忆\nQ1: ...' }], stream: false },
         init: {},
-        stack: ['at rewriteQuery (/scripts/extensions/third-party/ST-BaiBai-Book/dist/index.js:1:1)'],
+        stack: ['at rewriteQuery (http://127.0.0.1:8000/scripts/extensions/third-party/ST-BaiBai-Book/dist/index.js:1:1)'],
     });
     assert.equal(cls.sourceId, 'baibai');
     assert.equal(cls.taskLabel, '柏宝书-Query重写');
+
+    // 回归测试 1：主对话里带有柏宝书注入的旁注/私密简报，绝不能被误判为「柏宝书-记忆任务」
+    const mainWithBaiBaiInject = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            stream: true,
+            messages: [
+                { role: 'system', content: '你是一个角色扮演助手。' },
+                { role: 'user', content: '你好' },
+                { role: 'system', content: '【柏宝书旁注读取与正文分工】\n〔记忆系统私密简报｜仅你可见〕\n当前地点：王都' },
+            ],
+        },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:240:28)',
+            'at window.fetch (http://127.0.0.1:8000/scripts/extensions/third-party/JS-Slash-Runner/dist/index.js:74:1)',
+            'at sendOpenAIRequest (http://127.0.0.1:8000/scripts/openai.js:1200:25)',
+        ],
+    });
+    assert.equal(mainWithBaiBaiInject.sourceId, 'main');
+    assert.equal(mainWithBaiBaiInject.taskLabel, '主对话');
+
+    // 回归测试 2：其他第三方插件（如导演系统）读到含柏宝书旁注的聊天上下文，应按真实插件目录名归类
+    const otherExtWithBaiBaiText = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            stream: false,
+            messages: [
+                { role: 'system', content: '请推进剧情事件。参考：柏宝书旁注记录...' },
+                { role: 'user', content: '生成随机事件' },
+            ],
+        },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:240:28)',
+            'at triggerEvent (http://127.0.0.1:8000/scripts/extensions/third-party/random-event-director/index.js:88:12)',
+        ],
+    });
+    assert.equal(otherExtWithBaiBaiText.sourceId, 'other-ext');
+    assert.equal(otherExtWithBaiBaiText.sourceLabel, 'random-event-director');
+
+    // 回归测试 3：装了 shujuku 时，普通主对话仅经过 shujuku 的 fetch 透传包装帧，不能误判为龙血数据库
+    const mainPassingThroughShujuku = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: { stream: true, messages: [{ role: 'user', content: '普通聊天' }] },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:240:28)',
+            'at wrapper (http://127.0.0.1:8000/scripts/extensions/third-party/shujuku/index.js:55:10)',
+            'at sendOpenAIRequest (http://127.0.0.1:8000/scripts/openai.js:1200:25)',
+        ],
+    });
+    assert.equal(mainPassingThroughShujuku.sourceId, 'main');
+    assert.equal(mainPassingThroughShujuku.taskLabel, '主对话');
 });
 
 test('parser: 准确检测酒馆后端二次转换提示并提取 custom_include_body / custom_exclude_body', () => {
