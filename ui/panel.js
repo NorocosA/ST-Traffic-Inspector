@@ -164,6 +164,13 @@ export function createInspectorUI(store, options = {}) {
         // 忽略本地存储读取异常
     }
 
+    function getViewportOffsetTop() {
+        // 酒馆 html 带 transform: translateZ(0) 时，position: fixed 相对 html 框定位；
+        // 外层页面发生垂直滚动导致 html.top < 0 时需补偿 -htmlTop，防止弹窗顶部被顶出视口。
+        const htmlTop = document.documentElement?.getBoundingClientRect?.().top || 0;
+        return htmlTop < -0.5 ? Math.round(-htmlTop) : 0;
+    }
+
     function positionFab() {
         const vw = Math.round(Math.min(
             window.innerWidth || 1280,
@@ -171,11 +178,12 @@ export function createInspectorUI(store, options = {}) {
             window.visualViewport?.width || 99999,
         ));
         const vh = Math.round(window.visualViewport?.height || window.innerHeight || 800);
+        const offsetTop = getViewportOffsetTop();
         const fabH = fab.offsetHeight || 34;
         const fabW = fab.offsetWidth || 88;
         fabRight = Math.max(8, Math.min(vw - fabW - 8, fabRight));
         fabBottomOffset = Math.max(12, Math.min(vh - fabH - 12, fabBottomOffset));
-        const topPx = Math.max(8, vh - fabBottomOffset - fabH);
+        const topPx = Math.max(8, vh - fabBottomOffset - fabH) + offsetTop;
         fab.style.right = `${Math.round(fabRight)}px`;
         fab.style.top = `${Math.round(topPx)}px`;
         fab.style.bottom = 'auto';
@@ -242,6 +250,7 @@ export function createInspectorUI(store, options = {}) {
                     <button type="button" class="stti-chip" data-filter="main">主对话</button>
                     <button type="button" class="stti-chip" data-filter="baibai">柏宝书</button>
                     <button type="button" class="stti-chip" data-filter="shujuku">龙血数据库</button>
+                    <button type="button" class="stti-chip" data-filter="xiaobaix">小白X</button>
                     <button type="button" class="stti-chip" data-filter="aux">向量/其他</button>
                     <button type="button" class="stti-chip" data-filter="error">仅报错</button>
                 </div>
@@ -279,6 +288,8 @@ export function createInspectorUI(store, options = {}) {
         const vh = Math.round(window.visualViewport?.height || window.innerHeight || 800);
         const aspect = vw / Math.max(1, vh);
 
+        const offsetTop = getViewportOffsetTop();
+        overlay.style.top = `${offsetTop}px`;
         overlay.style.setProperty('--stti-vw', `${vw}px`);
         overlay.style.setProperty('--stti-vh', `${vh}px`);
 
@@ -318,6 +329,10 @@ export function createInspectorUI(store, options = {}) {
     }
 
     window.addEventListener('resize', applyDynamicLayout, { passive: true });
+    window.addEventListener('scroll', () => {
+        if (isOpen) applyDynamicLayout();
+        else positionFab();
+    }, { passive: true });
     window.addEventListener('orientationchange', applyDynamicLayout, { passive: true });
     window.visualViewport?.addEventListener('resize', applyDynamicLayout, { passive: true });
     applyDynamicLayout();
@@ -329,6 +344,7 @@ export function createInspectorUI(store, options = {}) {
             if (filterSource === 'main' && r.sourceId !== 'main') return false;
             if (filterSource === 'baibai' && r.sourceId !== 'baibai') return false;
             if (filterSource === 'shujuku' && r.sourceId !== 'shujuku') return false;
+            if (filterSource === 'xiaobaix' && r.sourceId !== 'xiaobaix') return false;
             if (filterSource === 'aux' && !['vector', 'other-ext'].includes(r.sourceId)) return false;
             if (filterSource === 'error' && r.status !== 'error') return false;
             if (kw) {

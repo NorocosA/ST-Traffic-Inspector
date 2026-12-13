@@ -153,6 +153,7 @@ function getFilteredRecords() {
         if (state.filterSource === 'main' && r.sourceId !== 'main') return false;
         if (state.filterSource === 'baibai' && r.sourceId !== 'baibai') return false;
         if (state.filterSource === 'shujuku' && r.sourceId !== 'shujuku') return false;
+        if (state.filterSource === 'xiaobaix' && r.sourceId !== 'xiaobaix') return false;
         if (state.filterSource === 'aux' && !['vector', 'other-ext'].includes(r.sourceId)) return false;
         if (state.filterSource === 'error' && r.status !== 'error') return false;
         if (kw) {

@@ -595,6 +595,144 @@ test('classify & match: 正确匹配各类端点与忽略无关请求', () => {
     });
     assert.equal(meowssiahMainThroughSPreset.sourceId, 'main');
     assert.equal(meowssiahMainThroughSPreset.taskLabel, '主对话 (含 2 个工具)');
+
+    // 回归测试 17：小白X (LittleWhiteBox) 各类真实后台任务准确归类为 xiaobaix 及对应子任务
+    const lwbStorySummary = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: { model: 'pg-gemini-3.5-flash-lite', stream: false, messages: [{ role: 'system', content: '请生成剧情总结' }] },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:307:27)',
+            'at observer (http://127.0.0.1:8000/scripts/extensions/third-party/LittleWhiteBox/dist/host/plugin.js:1:4500)',
+            'at processRequest (http://127.0.0.1:8000/scripts/custom-request.js:463:26)',
+            'at runSummary (http://127.0.0.1:8000/scripts/extensions/third-party/LittleWhiteBox/dist/apps/story-summary-DP0ilv7l.js:2:1200)',
+        ],
+    });
+    assert.equal(lwbStorySummary.sourceId, 'xiaobaix');
+    assert.equal(lwbStorySummary.taskLabel, '小白X-剧情总结');
+
+    // 回归测试 17b：四插件共存下小白X剧情总结因异步断栈只剩 streaming-generation 帧时，仍凭英文提示词特征精准归为 小白X-剧情总结
+    const lwbStorySummaryTruncated = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            model: 'pg-gemini-3.5-flash-lite',
+            stream: true,
+            messages: [
+                { role: 'system', content: 'You are a Story Analyst and Summary Specialist outputting JSON with mindful_prelude and arcUpdates.' },
+                { role: 'user', content: 'Summarize turns 1-5.' },
+            ],
+        },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:307:27)',
+            'at t (http://127.0.0.1:8000/scripts/extensions/third-party/LittleWhiteBox/dist/host/plugin.js:73:6374)',
+            'at window.fetch (http://127.0.0.1:8000/scripts/extensions/third-party/JS-Slash-Runner/dist/index.js:74:145295)',
+            'at forward (http://127.0.0.1:8000/scripts/extensions/third-party/shujuku/index.js:19:171801)',
+            'at wrapper (http://127.0.0.1:8000/scripts/extensions/third-party/shujuku/index.js:19:172370)',
+            'at async ChatCompletionService.sendRequest (http://127.0.0.1:8000/scripts/custom-request.js:463:26)',
+            'at async It.callAPI (http://127.0.0.1:8000/scripts/extensions/third-party/LittleWhiteBox/dist/shared/streaming-generation-BnFBtVZv.js:2:884)',
+        ],
+    });
+    assert.equal(lwbStorySummaryTruncated.sourceId, 'xiaobaix');
+    assert.equal(lwbStorySummaryTruncated.taskLabel, '小白X-剧情总结');
+
+    const lwbEmbed = classifyRequest({
+        url: 'https://api.siliconflow.cn/v1/embeddings',
+        kind: 'embedding',
+        transport: 'direct-external',
+        payload: { model: 'BAAI/bge-m3', input: ['场景文本'] },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:307:27)',
+            'at embedTexts (http://127.0.0.1:8000/scripts/extensions/third-party/LittleWhiteBox/dist/apps/story-summary-DP0ilv7l.js:4:910)',
+        ],
+    });
+    assert.equal(lwbEmbed.sourceId, 'xiaobaix');
+    assert.equal(lwbEmbed.taskLabel, '小白X-向量嵌入');
+
+    const lwbRerank = classifyRequest({
+        url: 'https://api.siliconflow.cn/v1/rerank',
+        kind: 'rerank',
+        transport: 'direct-external',
+        payload: { model: 'BAAI/bge-reranker-v2-m3', query: '当前剧情', documents: ['片段1'] },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:307:27)',
+            'at rerankChunks (http://127.0.0.1:8000/scripts/extensions/third-party/LittleWhiteBox/dist/apps/story-summary-DP0ilv7l.js:5:300)',
+        ],
+    });
+    assert.equal(lwbRerank.sourceId, 'xiaobaix');
+    assert.equal(lwbRerank.taskLabel, '小白X-记忆重排');
+
+    const lwbAgent = classifyRequest({
+        url: 'https://api.example.com/v1/chat/completions',
+        kind: 'chat',
+        transport: 'direct-external',
+        payload: { model: 'gemini-3.5-flash-lite', stream: true, messages: [{ role: 'user', content: '查设定' }] },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:307:27)',
+            'at runAgent (http://127.0.0.1:8000/scripts/extensions/third-party/LittleWhiteBox/dist/apps/assistant-Di9yoAcY.js:1:888)',
+        ],
+    });
+    assert.equal(lwbAgent.sourceId, 'xiaobaix');
+    assert.equal(lwbAgent.taskLabel, '小白X-助手/Agent');
+
+    const lwbProxyAnchor = classifyRequest({
+        url: 'https://api.siliconflow.cn/v1/chat/completions',
+        kind: 'chat',
+        transport: 'direct-external',
+        payload: {
+            model: 'Qwen/Qwen2.5-7B-Instruct',
+            stream: false,
+            messages: [{ role: 'system', content: '你为一段角色扮演对话逐轮写场景卡片。每次收到一轮对话：\n<round>\n{"anchors":[' }],
+        },
+        init: {},
+        stack: [],
+    });
+    assert.equal(lwbProxyAnchor.sourceId, 'xiaobaix');
+    assert.equal(lwbProxyAnchor.taskLabel, '小白X-锚点提取');
+
+    // 回归测试 18：通过小白X 前端渲染的互动选项按钮触发主对话（或主对话穿过小白X observer），绝不能误判为小白X
+    const mainTriggeredByLwbIframeOption = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: { model: 'pg-gemini-3.5-flash-lite', stream: true, messages: [{ role: 'user', content: '选择选项1' }] },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:307:27)',
+            'at observer (http://127.0.0.1:8000/scripts/extensions/third-party/LittleWhiteBox/dist/host/plugin.js:1:4500)',
+            'at sendOpenAIRequest (http://127.0.0.1:8000/scripts/openai.js:3149:28)',
+            'at async sendStreamingRequest (http://127.0.0.1:8000/script.js:6154:20)',
+            'at async finishGenerating (http://127.0.0.1:8000/script.js:5393:44)',
+            'at async sendTextareaMessage (http://127.0.0.1:8000/script.js:1764:22)',
+            'at async onOptionClick (http://127.0.0.1:8000/scripts/extensions/third-party/LittleWhiteBox/dist/host/plugin.js:3:900)',
+        ],
+    });
+    assert.equal(mainTriggeredByLwbIframeOption.sourceId, 'main');
+    assert.equal(mainTriggeredByLwbIframeOption.taskLabel, '主对话');
+
+    // 回归测试 19：酒馆助手 about:srcdoc 静默请求穿过压缩版小白X（at t）观察帧，不能被误归为小白X
+    const srcdocThroughLwbObserver = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: { model: 'pg-gemini-3.5-flash-lite', stream: false, messages: [{ role: 'user', content: '静默请求' }] },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:307:27)',
+            'at t (http://127.0.0.1:8000/scripts/extensions/third-party/LittleWhiteBox/dist/host/plugin.js:73:6374)',
+            'at window.fetch (http://127.0.0.1:8000/scripts/extensions/third-party/JS-Slash-Runner/dist/index.js:74:145295)',
+            'at runCustomSummary (about:srcdoc:850:12)',
+        ],
+    });
+    assert.equal(srcdocThroughLwbObserver.sourceId, 'main');
+    assert.equal(srcdocThroughLwbObserver.taskLabel, '对话 / 静默生成');
 });
 
 test('parser: 准确检测酒馆后端二次转换提示并提取 custom_include_body / custom_exclude_body', () => {

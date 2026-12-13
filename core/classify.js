@@ -1,7 +1,7 @@
 /**
  * 请求过滤与来源分类模块：
  * 识别酒馆主对话、柏宝书 (ST-BaiBai-Book)、龙血玄黄·数据库 (AlbusKen/shujuku)、
- * 酒馆助手 (JS-Slash-Runner) 及各类直连/向量/重排请求。
+ * 小白X (LittleWhiteBox)、酒馆助手 (JS-Slash-Runner)、SPreset 及各类直连/向量/重排请求。
  */
 
 export const ACU_INTERNAL_FETCH_SYMBOL = Symbol.for('acu.internal-generation-fetch');
@@ -175,6 +175,8 @@ function samplePayloadText(payload) {
  *   thirdPartyExt: string,
  *   isBaiBaiOrigin: boolean,
  *   isAcuOrigin: boolean,
+ *   isLwbOrigin: boolean,
+ *   lwbStackHint: string,
  *   isBuiltInSummary: boolean,
  *   isMainChatHostFlow: boolean,
  *   isQuietHostFlow: boolean,
@@ -187,6 +189,8 @@ function resolveOriginatorFromStack(stack) {
             thirdPartyExt: '',
             isBaiBaiOrigin: false,
             isAcuOrigin: false,
+            isLwbOrigin: false,
+            lwbStackHint: '',
             isBuiltInSummary: false,
             isMainChatHostFlow: false,
             isQuietHostFlow: false,
@@ -198,9 +202,13 @@ function resolveOriginatorFromStack(stack) {
     const hostSenderIdx = lines.findIndex(l =>
         /\/scripts\/(openai|custom-request|textgen-settings|kai-settings|nai-settings|horde)\.js|\/scripts\/extensions\/(?!third-party\/)|sendOpenAIRequest|sendGenerationRequest/i.test(l),
     );
-    // 如果经由酒馆宿主发送器发送，只检查其之下的真正调用方，彻底忽略上层所有 fetch 包装器（即便已被压缩混淆）
+    // 如果经由酒馆宿主发送器发送，只检查其之下的真正调用方；
+    // 若未经过宿主发送器（例如 about:srcdoc 或第三方直连），但经过了 JS-Slash-Runner 的 window.fetch，
+    // 则所有位于 JS-Slash-Runner 之上的帧（如压缩后的 LittleWhiteBox observer）必然只是更底层的 fetch 观察层，同样跳过。
+    const jsrFetchIdx = lines.findIndex(l => /\/scripts\/extensions\/third-party\/js-slash-runner\//i.test(l));
+    const cutoffIdx = hostSenderIdx >= 0 ? hostSenderIdx : jsrFetchIdx;
     const hostAndBelow = hostSenderIdx >= 0 ? lines.slice(hostSenderIdx) : lines;
-    const candidateLines = hostSenderIdx >= 0 ? lines.slice(hostSenderIdx + 1) : lines;
+    const candidateLines = cutoffIdx >= 0 ? lines.slice(cutoffIdx + 1) : lines;
 
     const isCustomRequest = hostAndBelow.some(l => /\/scripts\/custom-request\.js/i.test(l));
     const isQuietHostFlow = hostAndBelow.some(l => /\b(generateRaw|generateRawData|generateQuietPrompt)\b/i.test(l));
@@ -218,6 +226,8 @@ function resolveOriginatorFromStack(stack) {
     let deepestThirdParty = '';
     let isBaiBaiOrigin = false;
     let isAcuOrigin = false;
+    let isLwbOrigin = false;
+    let lwbStackHint = '';
     const isBuiltInSummary = hostAndBelow.some(l => /\/extensions\/(memory|summarize)\//i.test(l));
 
     // 自底向上（从最外层调用方往里找）锁定真正的请求发起者
@@ -241,6 +251,19 @@ function resolveOriginatorFromStack(stack) {
             }
             continue;
         }
+        if (/littlewhitebox|xiaobaix/i.test(lower)) {
+            // 排除 message-preview / debug-panel / save-receipt 等透明 fetch 观察包装帧，避免误抢其他脚本/插件的直连请求
+            const isLwbObserverOnly = hostSenderIdx < 0 && (
+                /\b(observer|observe)\b/i.test(line) ||
+                /debug-panel|message-preview|save-receipt|save-proof|host-settings-save/i.test(line)
+            );
+            if (!isLwbObserverOnly) {
+                isLwbOrigin = true;
+                lwbStackHint = candidateLines.filter(l => /littlewhitebox|xiaobaix/i.test(l)).join('\n');
+                break;
+            }
+            continue;
+        }
         deepestThirdParty = name;
         break;
     }
@@ -249,6 +272,8 @@ function resolveOriginatorFromStack(stack) {
         thirdPartyExt: deepestThirdParty,
         isBaiBaiOrigin,
         isAcuOrigin,
+        isLwbOrigin,
+        lwbStackHint,
         isBuiltInSummary,
         isMainChatHostFlow,
         isQuietHostFlow,
@@ -331,7 +356,44 @@ export function classifyRequest(ctx) {
         };
     }
 
-    // 3. 向量 / 重排（其他插件或酒馆原生）
+    // 3. 小白X (LittleWhiteBox)
+    // 排除通过小白X 前端渲染的互动选项按钮触发的主对话（isMainChatHostFlow === true）；
+    // 同时支持本地反代模式（无 JS 栈）识别小白X L0 场景锚点提取任务。
+    const isLwbAnchorPrompt =
+        firstSystem.includes('你为一段角色扮演对话逐轮写场景卡片') ||
+        (firstSystem.includes('{"anchors":[') && firstSystem.includes('<round>'));
+
+    if ((origin.isLwbOrigin && !origin.isMainChatHostFlow) || isLwbAnchorPrompt) {
+        const hint = origin.lwbStackHint || '';
+        let taskLabel = '小白X-后台任务';
+        if (kind === 'embedding') {
+            taskLabel = '小白X-向量嵌入';
+        } else if (kind === 'rerank') {
+            taskLabel = '小白X-记忆重排';
+        } else if (isLwbAnchorPrompt || /atom-extraction|anchor/i.test(hint)) {
+            taskLabel = '小白X-锚点提取';
+        } else if (/novel-draw|\/draw\//i.test(hint)) {
+            taskLabel = '小白X-生图/多模态';
+        } else if (/tts-|\/tts\//i.test(hint)) {
+            taskLabel = '小白X-语音合成';
+        } else if (/story-outline|ena-planner/i.test(hint)) {
+            taskLabel = '小白X-剧情大纲/规划';
+        } else if (/story-summary/i.test(hint) || /剧情总结|记忆总结|事件总结|Story Analyst|Summary Specialist|arcUpdates|factUpdates|mindful_prelude/i.test(sample)) {
+            taskLabel = '小白X-剧情总结';
+        } else if (/assistant-|agent-core|xiaobai-os/i.test(hint)) {
+            taskLabel = '小白X-助手/Agent';
+        } else if (/scheduled-tasks/i.test(hint)) {
+            taskLabel = '小白X-循环任务';
+        }
+        return {
+            sourceId: 'xiaobaix',
+            sourceLabel: '小白X',
+            taskLabel,
+            badgeClass: 'stti-badge-lwb',
+        };
+    }
+
+    // 4. 向量 / 重排（其他插件或酒馆原生）
     if (kind === 'embedding') {
         return {
             sourceId: 'vector',

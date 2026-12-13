@@ -328,6 +328,11 @@
     color: #fcd34d;
 }
 
+.stti-badge-lwb {
+    background: rgba(244, 114, 182, 0.22);
+    color: #f9a8d4;
+}
+
 .stti-badge-aux {
     background: rgba(34, 197, 94, 0.2);
     color: #86efac;
