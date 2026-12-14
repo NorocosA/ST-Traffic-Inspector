@@ -77,6 +77,7 @@ export function createTrafficStore(initialOptions = {}) {
     let enabled = initialOptions.enabled ?? true;
     let maxRecords = initialOptions.maxRecords ?? 50;
     let seq = 0;
+    let activeCaptureDepth = 0;
 
     /** @type {Array<any>} */
     const records = [];
@@ -290,11 +291,12 @@ export function createTrafficStore(initialOptions = {}) {
     }
 
     /**
-     * 在目标 window / globalThis 上安装旁路 fetch 拦截器（幂等）。
+     * 在目标 window / globalThis（或同源酒馆助手脚本 iframe）上安装旁路 fetch 拦截器（幂等）。
      * @param {typeof globalThis} [targetHost]
+     * @param {{ sourceHint?: string }} [installOpts]
      * @returns {() => void}
      */
-    function install(targetHost = globalThis) {
+    function install(targetHost = globalThis, installOpts = {}) {
         const currentFetch = targetHost.fetch;
         if (typeof currentFetch !== 'function') {
             throw new Error('fetch 不可用，无法安装请求透视镜');
@@ -304,11 +306,12 @@ export function createTrafficStore(initialOptions = {}) {
         }
 
         const originalFetch = currentFetch;
+        const sourceHint = typeof installOpts?.sourceHint === 'string' ? installOpts.sourceHint : '';
         let disposed = false;
 
         const wrappedFetch = function (input, init) {
             const receiver = this || targetHost;
-            if (disposed || !enabled) {
+            if (disposed || !enabled || activeCaptureDepth > 0) {
                 return originalFetch.call(receiver, input, init);
             }
 
@@ -405,6 +408,7 @@ export function createTrafficStore(initialOptions = {}) {
                     payload: sanitized,
                     init,
                     stack,
+                    sourceHint,
                 });
                 updateRecord(rec, {
                     ...cls,
@@ -423,6 +427,7 @@ export function createTrafficStore(initialOptions = {}) {
 
             let fetchPromise;
             try {
+                activeCaptureDepth += 1;
                 fetchPromise = originalFetch.call(receiver, input, init);
             } catch (syncErr) {
                 const finishedAt = Date.now();
@@ -433,6 +438,8 @@ export function createTrafficStore(initialOptions = {}) {
                     errorMessage: redactText(syncErr instanceof Error ? syncErr.message : String(syncErr), requestSecretSet),
                 });
                 throw syncErr;
+            } finally {
+                activeCaptureDepth = Math.max(0, activeCaptureDepth - 1);
             }
 
             const requestSignal = init?.signal ?? (input && typeof input === 'object' ? input.signal : null);

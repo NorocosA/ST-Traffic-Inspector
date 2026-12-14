@@ -61,6 +61,56 @@ const store = createTrafficStore({
 });
 store.install(window);
 
+// 1b. 自动监听酒馆助手同源脚本 iframe (TH-script--*)，捕获脚本内直接调用的裸 fetch（如狐忆 Embedding/Rerank、卢克之光副 API）
+function attachScriptIframe(iframe) {
+    if (!iframe || iframe.tagName !== 'IFRAME') return;
+    const iframeId = String(iframe.id || iframe.name || '');
+    if (!iframeId.startsWith('TH-script--')) return;
+    const tryInstall = () => {
+        try {
+            const win = iframe.contentWindow;
+            if (win && typeof win.fetch === 'function') {
+                store.install(win, { sourceHint: iframeId });
+            }
+        } catch {
+            // 忽略跨域或已销毁 iframe
+        }
+    };
+    tryInstall();
+    if (!iframe.dataset.sttiObserved) {
+        iframe.dataset.sttiObserved = '1';
+        iframe.addEventListener('load', tryInstall);
+    }
+}
+
+function startScriptIframeWatcher() {
+    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
+    const scan = (root) => {
+        if (!root) return;
+        if (root.tagName === 'IFRAME') attachScriptIframe(root);
+        else if (typeof root.querySelectorAll === 'function') {
+            for (const f of root.querySelectorAll('iframe[id^="TH-script--"]')) {
+                attachScriptIframe(f);
+            }
+        }
+    };
+    scan(document);
+    const obs = new MutationObserver((mutations) => {
+        for (const m of mutations) {
+            for (const node of m.addedNodes) {
+                if (node && node.nodeType === 1) scan(node);
+            }
+        }
+    });
+    const observeTarget = () => {
+        const target = document.documentElement || document.body;
+        if (target) obs.observe(target, { childList: true, subtree: true });
+    };
+    if (document.documentElement) observeTarget();
+    else document.addEventListener('DOMContentLoaded', observeTarget, { once: true });
+}
+startScriptIframeWatcher();
+
 // 暴露只读调试句柄，便于高级用户或脚本快速打开/导出
 globalThis.STTrafficInspector = {
     getRecords: () => store.getRecords(),

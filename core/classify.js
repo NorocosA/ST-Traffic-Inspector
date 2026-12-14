@@ -34,7 +34,7 @@ export function matchAiEndpoint(rawUrl, method = 'GET') {
 
     const transport = isSameOrigin ? 'tavern-backend' : 'direct-external';
 
-    // 1. 酒馆后端生成与向量端点
+    // 1. 酒馆后端生成、向量与 CORS 代理端点 (/proxy/https://...)
     if (isSameOrigin) {
         if (pathname === '/api/backends/chat-completions/generate') {
             return { capture: true, transport, kind: 'chat' };
@@ -53,6 +53,22 @@ export function matchAiEndpoint(rawUrl, method = 'GET') {
         }
         if (/^\/api\/(openai|google|openrouter|deepseek|volcengine|minimax)\/.*generate/i.test(pathname)) {
             return { capture: true, transport, kind: 'chat' };
+        }
+        if (/^\/proxy\//i.test(pathname)) {
+            let innerUrl = pathname.slice('/proxy/'.length);
+            if (!/^https?:\/\//i.test(innerUrl)) {
+                try {
+                    innerUrl = decodeURIComponent(innerUrl);
+                } catch {
+                    // ignore malformed percent encoding
+                }
+            }
+            if (/^https?:\/\//i.test(innerUrl)) {
+                const innerMatched = matchAiEndpoint(innerUrl, upperMethod);
+                if (innerMatched.capture) {
+                    return { capture: true, transport: 'tavern-backend', kind: innerMatched.kind };
+                }
+            }
         }
         return { capture: false, transport, kind: 'other' };
     }
@@ -324,7 +340,7 @@ function resolveOriginatorFromStack(stack) {
  * @returns {{ sourceId: string, sourceLabel: string, taskLabel: string, badgeClass: string }}
  */
 export function classifyRequest(ctx) {
-    const { kind, transport, payload, init, stack } = ctx;
+    const { kind, transport, payload, init, stack, sourceHint = '' } = ctx;
     const { sample, firstSystem, lastSystem, hasBaiBaiMainInjection } = samplePayloadText(payload);
     const toolNames = Array.isArray(payload?.tools)
         ? payload.tools.map(t => t?.function?.name || t?.name || '').filter(Boolean)
@@ -611,15 +627,25 @@ export function classifyRequest(ctx) {
         };
     }
 
-    // 4.7 狐神抚预设内置脚本副任务（🦊玄狐・狐神撫，支持 generation_id 与真实提示词签名双重识别；排除主对话注入块）
+    // 4.7 狐神抚预设内置脚本副任务（🦊玄狐・狐神撫，支持 generation_id、iframe 来源提示与真实提示词签名三重识别；排除主对话注入块）
     const genId = typeof payload?.generation_id === 'string' ? payload.generation_id : '';
+    const isFoxIframeHint = /狐神|玄狐|xuanhu/i.test(String(sourceHint || ''));
     const isFoxJudgePrompt = sample.includes('你是狐神抚，现在要执行【五狐裁决】') || sample.includes('【五狐分身】');
     const isFoxSummaryPrompt = firstSystem.includes('你是全文大总结模型。') || sample.includes('【大总结提示词');
     const isFoxBeatPrompt =
         sample.includes('你是用户画像深度分析师') ||
         sample.includes('你是用户偏好分析师') ||
         (sample.includes('用户对刚生成的AI回复不满意') && sample.includes('狐神抚'));
-    const isFoxMemoryExtractPrompt = sample.includes('【狐忆提取详细程度控制】');
+    const isFoxMemoryAnalyzePrompt =
+        sample.includes('你是长期记忆库管理助手。你必须维护一个结构化长期记忆库。') ||
+        sample.includes('【狐忆提取详细程度控制】') ||
+        (sample.includes('【已有剧情摘要与本次目标】') && sample.includes('【已有长期记忆】'));
+    const isFoxMemoryCompressPrompt =
+        sample.includes('请立刻输出记忆压缩信息句（禁止寒暄、禁止标签、禁止解释）') ||
+        (sample.includes('===== 召回记忆素材 =====') && sample.includes('===== 人设档案 ====='));
+    const isFoxPushPrompt =
+        sample.includes('你是剧情大纲润色、记忆召回与注意事项整理助手。') ||
+        (sample.includes('===== 记忆数据 =====') && sample.includes('【记忆库召回内容】'));
     const isFoxParallelPrompt =
         sample.includes('【平行世界思考 · 核心规则】') ||
         sample.includes('【平行世界生成前思考】');
@@ -629,14 +655,20 @@ export function classifyRequest(ctx) {
             isFoxJudgePrompt ||
             isFoxSummaryPrompt ||
             isFoxBeatPrompt ||
-            isFoxMemoryExtractPrompt ||
+            isFoxMemoryAnalyzePrompt ||
+            isFoxMemoryCompressPrompt ||
+            isFoxPushPrompt ||
             isFoxParallelPrompt ||
             isFoxOutlinePrompt
         );
 
-    if (/^xuanhu_/i.test(genId) || isFoxAuxPrompt) {
+    if (/^xuanhu_/i.test(genId) || isFoxAuxPrompt || (isFoxIframeHint && !origin.isMainChatHostFlow)) {
         let taskLabel = '狐神抚-副任务';
-        if (/^xuanhu_fox_judge/i.test(genId) || isFoxJudgePrompt) {
+        if (kind === 'embedding') {
+            taskLabel = '狐神抚-狐忆向量';
+        } else if (kind === 'rerank') {
+            taskLabel = '狐神抚-狐忆重排';
+        } else if (/^xuanhu_fox_judge/i.test(genId) || isFoxJudgePrompt) {
             taskLabel = '狐神抚-五狐裁决';
         } else if (/^xuanhu_full_summary/i.test(genId) || isFoxSummaryPrompt) {
             taskLabel = '狐神抚-全文大总结';
@@ -644,9 +676,11 @@ export function classifyRequest(ctx) {
             taskLabel = '狐神抚-狐构大纲';
         } else if (/^xuanhu_beat_mode/i.test(genId) || isFoxBeatPrompt) {
             taskLabel = '狐神抚-拷打/偏好分析';
-        } else if (/^xuanhu_fox_memory/i.test(genId) || isFoxMemoryExtractPrompt) {
+        } else if (/^xuanhu_fox_memory_compress/i.test(genId) || isFoxMemoryCompressPrompt) {
+            taskLabel = '狐神抚-狐忆压缩';
+        } else if (/^xuanhu_fox_memory/i.test(genId) || isFoxMemoryAnalyzePrompt) {
             taskLabel = '狐神抚-狐忆分析';
-        } else if (/^xuanhu_fox_push/i.test(genId)) {
+        } else if (/^xuanhu_fox_push/i.test(genId) || isFoxPushPrompt) {
             taskLabel = '狐神抚-狐忆推进';
         } else if (/^xuanhu_husou_search/i.test(genId)) {
             taskLabel = '狐神抚-狐搜';
@@ -656,6 +690,19 @@ export function classifyRequest(ctx) {
         return {
             sourceId: 'other-ext',
             sourceLabel: '狐神抚',
+            taskLabel,
+            badgeClass: 'stti-badge-aux',
+        };
+    }
+
+    // 4.8 卢克之光 (TH-script iframe 内发起的直连副 API / 向量 / 重排请求)
+    if (/卢克之光|luker/i.test(String(sourceHint || '')) && !origin.isMainChatHostFlow) {
+        let taskLabel = '卢克之光-副API';
+        if (kind === 'embedding') taskLabel = '卢克之光-向量';
+        else if (kind === 'rerank') taskLabel = '卢克之光-重排';
+        return {
+            sourceId: 'other-ext',
+            sourceLabel: '卢克之光',
             taskLabel,
             badgeClass: 'stti-badge-aux',
         };

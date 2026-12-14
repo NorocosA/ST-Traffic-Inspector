@@ -1385,6 +1385,92 @@ test('classifyRequest: 第二梯队 6 个社区主流插件精准归类与防误
     const lkThink = splitInlineThinkBlocks('<lk_cot>卢克之光思维链步骤</lk_cot>\n真正的故事正文。');
     assert.equal(lkThink.reasoning, '卢克之光思维链步骤');
     assert.equal(lkThink.contentWithoutThink, '真正的故事正文。');
+
+    // 8. 狐忆 (FoxMemory) 三大核心任务（分析 / 压缩 / 推进）、/proxy/https://... CORS代理回退与 TH-script iframe 向量/重排抓包
+    assert.deepEqual(
+        matchAiEndpoint('/proxy/https://api.siliconflow.cn/v1/embeddings', 'POST'),
+        { capture: true, transport: 'tavern-backend', kind: 'embedding' },
+    );
+    assert.deepEqual(
+        matchAiEndpoint('/proxy/https://api.siliconflow.cn/v1/rerank', 'POST'),
+        { capture: true, transport: 'tavern-backend', kind: 'rerank' },
+    );
+
+    const foxMemAnalyze = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            stream: false,
+            messages: [
+                { role: 'system', content: '你是长期记忆库管理助手。你必须维护一个结构化长期记忆库。' },
+                { role: 'user', content: '【已有剧情摘要与本次目标】\n【已有长期记忆】' },
+            ],
+        },
+        init: {},
+        stack: [],
+    });
+    assert.equal(foxMemAnalyze.sourceLabel, '狐神抚');
+    assert.equal(foxMemAnalyze.taskLabel, '狐神抚-狐忆分析');
+
+    const foxMemCompress = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            stream: false,
+            messages: [
+                { role: 'system', content: '===== 召回记忆素材 =====\n片段A' },
+                { role: 'system', content: '===== 人设档案 =====\nSeraphina' },
+                { role: 'user', content: '请立刻输出记忆压缩信息句（禁止寒暄、禁止标签、禁止解释）：' },
+            ],
+        },
+        init: {},
+        stack: [],
+    });
+    assert.equal(foxMemCompress.sourceLabel, '狐神抚');
+    assert.equal(foxMemCompress.taskLabel, '狐神抚-狐忆压缩');
+
+    const foxMemPush = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            stream: false,
+            messages: [
+                { role: 'system', content: '===== 记忆数据 =====\n【记忆库召回内容】' },
+                { role: 'system', content: '你是剧情大纲润色、记忆召回与注意事项整理助手。' },
+            ],
+        },
+        init: {},
+        stack: [],
+    });
+    assert.equal(foxMemPush.sourceLabel, '狐神抚');
+    assert.equal(foxMemPush.taskLabel, '狐神抚-狐忆推进');
+
+    const foxIframeEmb = classifyRequest({
+        url: 'https://api.siliconflow.cn/v1/embeddings',
+        kind: 'embedding',
+        transport: 'direct-external',
+        payload: { model: 'BAAI/bge-m3', input: ['狐忆测试条目'] },
+        init: {},
+        stack: [],
+        sourceHint: 'TH-script--🦊玄狐・狐神撫--e3c5f706-8824-4582-80eb-1bb65a6dc144',
+    });
+    assert.equal(foxIframeEmb.sourceLabel, '狐神抚');
+    assert.equal(foxIframeEmb.taskLabel, '狐神抚-狐忆向量');
+
+    const foxIframeRerank = classifyRequest({
+        url: '/proxy/https://api.siliconflow.cn/v1/rerank',
+        kind: 'rerank',
+        transport: 'tavern-backend',
+        payload: { model: 'BAAI/bge-reranker-v2-m3', query: '晨雾', documents: ['片段1'] },
+        init: {},
+        stack: [],
+        sourceHint: 'TH-script--🦊玄狐・狐神撫--e3c5f706-8824-4582-80eb-1bb65a6dc144',
+    });
+    assert.equal(foxIframeRerank.sourceLabel, '狐神抚');
+    assert.equal(foxIframeRerank.taskLabel, '狐神抚-狐忆重排');
 });
 
 test('interceptor & redact: 构画 custom_include_headers 脱敏、b64_json 折叠与二进制响应安全跳过', async () => {
