@@ -1,7 +1,9 @@
 /**
  * 请求过滤与来源分类模块：
  * 识别酒馆主对话、柏宝书 (ST-BaiBai-Book)、龙血玄黄·数据库 (AlbusKen/shujuku)、
- * 小白X (LittleWhiteBox)、酒馆助手 (JS-Slash-Runner)、SPreset 及各类直连/向量/重排请求。
+ * 小白X (LittleWhiteBox)、柏宝绘 (ST-BaiBai-Image)、墨韵校样 (Auto-Rewrite-Studio)、
+ * 记忆增强表格 (st-memory-enhancement)、Horae 时光记忆、构画 (ST-SevenDaysCal)、
+ * Amily2号助手、酒馆助手 (JS-Slash-Runner)、SPreset 及各类直连/向量/重排请求。
  */
 
 export const ACU_INTERNAL_FETCH_SYMBOL = Symbol.for('acu.internal-generation-fetch');
@@ -165,6 +167,22 @@ function samplePayloadText(payload) {
 }
 
 /**
+ * 将常见第二梯队第三方扩展目录名归一化为固定标识键。
+ * @param {string} lowerName
+ * @returns {'baibai-image' | 'auto-rewrite-studio' | 'memory-enhancement' | 'horae' | 'sevendayscal' | 'amily2' | ''}
+ */
+function identifyKnownTier2Ext(lowerName) {
+    if (!lowerName) return '';
+    if (/st-baibai-image|baibai-image/i.test(lowerName)) return 'baibai-image';
+    if (/auto-rewrite-studio/i.test(lowerName)) return 'auto-rewrite-studio';
+    if (/st-memory-enhancement|memory-enhancement/i.test(lowerName)) return 'memory-enhancement';
+    if (/horae/i.test(lowerName)) return 'horae';
+    if (/sevendayscal|gouhua/i.test(lowerName)) return 'sevendayscal';
+    if (/amily2/i.test(lowerName)) return 'amily2';
+    return '';
+}
+
+/**
  * 从 JS 调用栈自底向上定位“真正发起请求”的扩展（排除顶部透明 fetch 包装帧，并识别酒馆主对话宿主流程）。
  * 原理：在调用栈中，透明 fetch 包装层位于顶部（靠近 wrappedFetch，位于酒馆宿主发送器之上）；
  * 真正发起请求的扩展位于栈底（若经由 openai.js / custom-request.js 等宿主发送器，则位于其之下）。
@@ -173,6 +191,8 @@ function samplePayloadText(payload) {
  * @param {string[]} stack
  * @returns {{
  *   thirdPartyExt: string,
+ *   knownTier2Key: string,
+ *   thirdPartyStackHint: string,
  *   isBaiBaiOrigin: boolean,
  *   isAcuOrigin: boolean,
  *   isLwbOrigin: boolean,
@@ -187,6 +207,8 @@ function resolveOriginatorFromStack(stack) {
     if (!Array.isArray(stack) || stack.length === 0) {
         return {
             thirdPartyExt: '',
+            knownTier2Key: '',
+            thirdPartyStackHint: '',
             isBaiBaiOrigin: false,
             isAcuOrigin: false,
             isLwbOrigin: false,
@@ -224,6 +246,8 @@ function resolveOriginatorFromStack(stack) {
     const isTransparentWrapperExt = (lowerName) =>
         WRAPPER_ONLY.has(lowerName) || /^(?:st-|sillytavern-)?spreset(?:[-_].*)?$/i.test(lowerName);
     let deepestThirdParty = '';
+    let knownTier2Key = '';
+    let thirdPartyStackHint = '';
     let isBaiBaiOrigin = false;
     let isAcuOrigin = false;
     let isLwbOrigin = false;
@@ -265,11 +289,17 @@ function resolveOriginatorFromStack(stack) {
             continue;
         }
         deepestThirdParty = name;
+        knownTier2Key = identifyKnownTier2Ext(lower);
+        const escapedFolder = m[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const folderRe = new RegExp(`/scripts/extensions/third-party/${escapedFolder}/`, 'i');
+        thirdPartyStackHint = candidateLines.filter(l => folderRe.test(l)).join('\n');
         break;
     }
 
     return {
         thirdPartyExt: deepestThirdParty,
+        knownTier2Key,
+        thirdPartyStackHint,
         isBaiBaiOrigin,
         isAcuOrigin,
         isLwbOrigin,
@@ -304,11 +334,52 @@ export function classifyRequest(ctx) {
     const isAcuSymbol = Boolean(init && typeof init === 'object' && init[ACU_INTERNAL_FETCH_SYMBOL]);
     const hasTurnTools = toolNames.some(name => /^turn_\d+/i.test(name));
 
+    // 预先计算第二梯队代表性插件的提示词指纹（兼顾断栈场景与本地反代无栈模式）
+    const isAutoRewritePrompt =
+        firstSystem.includes('你是一位严苛但极具洞察力的小说主审编辑') ||
+        firstSystem.includes('你是一位冷酷、毒舌、极度挑剔的资深文学盲审评委') ||
+        firstSystem.includes('你是一位严苛的文字核查总编') ||
+        sample.includes('[重写阶段最高优先级覆盖指令]') ||
+        sample.includes('[双模型重写阶段指令]') ||
+        sample.includes('对【待审初稿】逐项诊断并产出具体的审稿修改单') ||
+        sample.includes('请担任毒舌去AI味审校编辑');
+
+    const isBaiBaiImagePrompt =
+        sample.includes('为上方已完结的「目标正文」提取插画分镜') ||
+        sample.includes('输出配套的视觉分镜') ||
+        sample.includes('【输出前思考清单】') ||
+        sample.includes('【角色固定外貌库】') ||
+        sample.includes('[NovelAI 4.5/V5 Prompt Specification]') ||
+        sample.includes('[COMPANION ILLUSTRATION') ||
+        firstSystem.includes('你是 ComfyUI API 格式工作流的动态参数定位器') ||
+        sample.includes('角色参考：柏宝书本次未提供') ||
+        (sample.includes('提取插画分镜') && sample.includes('<thinking>'));
+
+    const isMemoryTablePrompt =
+        firstSystem.includes('现在你是一个专业的表格整理助手') ||
+        (sample.includes('<整理规则>') && sample.includes('<当前表格>') && sample.includes('<新的表格>'));
+
+    const isHoraePrompt =
+        sample.includes('禁止输出 agenda/costume/location/atmosphere/characters') ||
+        (sample.includes('<horaesummary>') && /总结|摘要|压缩|summary/i.test(sample));
+
+    const isSevenDaysCalPrompt =
+        firstSystem.includes('你是一个客观的第三方叙事记录员') && sample.includes('时间锚点:');
+
     // 1. 龙血玄黄·数据库 (AlbusKen/shujuku)
+    // 注意：部分第三方插件（如 墨韵校样 Auto-Rewrite-Studio）也会借用 Symbol.for('acu.internal-generation-fetch')
+    // 以避免被 shujuku 的零层拦截器劫持，因此仅在调用栈未指向其他扩展且非其他插件专属提示词时，才将 isAcuSymbol 归为龙血数据库。
+    const isTrustedAcuSymbol =
+        isAcuSymbol &&
+        !origin.knownTier2Key &&
+        !origin.thirdPartyExt &&
+        !origin.isBaiBaiOrigin &&
+        !origin.isLwbOrigin &&
+        !isAutoRewritePrompt;
     const isAcuCrossfireProxy =
         (kind === 'rerank' && typeof payload?.instruction === 'string' && /纪要条目|交火/.test(payload.instruction)) ||
         /交火模式纪要索引召回/.test(sample);
-    if (isAcuSymbol || hasTurnTools || origin.isAcuOrigin || isAcuCrossfireProxy) {
+    if (isTrustedAcuSymbol || hasTurnTools || origin.isAcuOrigin || isAcuCrossfireProxy) {
         let taskLabel = '数据库请求';
         if (kind === 'embedding') taskLabel = '数据库-向量嵌入';
         else if (kind === 'rerank') taskLabel = '数据库-重排';
@@ -332,14 +403,18 @@ export function classifyRequest(ctx) {
     }
 
     // 2. 柏宝书 (ST-BaiBai-Book)
-    // 严格区分“柏宝书后台任务”与“柏宝书注入到主对话中的私密简报/旁注说明”，禁止用宽泛关键词 '柏宝书' 匹配。
+    // 严格区分“柏宝书后台任务”、“同作者柏宝绘 (ST-BaiBai-Image，同样使用 <nvwa_standalone_core> 破限头)”
+    // 以及“柏宝书注入到主对话中的私密简报/旁注说明”，禁止用宽泛关键词 '柏宝书' 匹配。
+    const isBaiBaiImageCandidate = origin.knownTier2Key === 'baibai-image' || isBaiBaiImagePrompt;
     const isBaiBaiTaskPrompt =
-        firstSystem.includes('<nvwa_standalone_core>') ||
-        (!hasBaiBaiMainInjection && (
-            sample.includes('你是严谨的剧情记忆整理员') ||
-            (lastSystem.includes('【输出前核查】') && lastSystem.includes('【检查记录与最终结果输出协议】')) ||
-            (sample.includes('INTENT:') && sample.includes('Q1:') && /检索|query|重写/i.test(sample))
-        ));
+        !isBaiBaiImageCandidate && (
+            firstSystem.includes('<nvwa_standalone_core>') ||
+            (!hasBaiBaiMainInjection && (
+                sample.includes('你是严谨的剧情记忆整理员') ||
+                (lastSystem.includes('【输出前核查】') && lastSystem.includes('【检查记录与最终结果输出协议】')) ||
+                (sample.includes('INTENT:') && sample.includes('Q1:') && /检索|query|重写/i.test(sample))
+            ))
+        );
 
     if (origin.isBaiBaiOrigin || isBaiBaiTaskPrompt) {
         let taskLabel = '柏宝书-记忆任务';
@@ -399,7 +474,144 @@ export function classifyRequest(ctx) {
         };
     }
 
-    // 4. 向量 / 重排（其他插件或酒馆原生）
+    // 4. 第二梯队社区主流插件精准识别（含流式直连 /api/backends/chat-completions/generate 放行，避免被主对话流式兜底误吞）
+    const extHint = origin.thirdPartyStackHint || '';
+
+    // 4.1 柏宝绘 (ST-BaiBai-Image) — 允许 currentPreset 模式经酒馆助手 generate 走主预设链路时仍准确归类
+    if (origin.knownTier2Key === 'baibai-image' || isBaiBaiImagePrompt) {
+        let taskLabel = '柏宝绘-分镜/提示词';
+        const isStoryboardAutoTag =
+            sample.includes('视觉分镜') ||
+            sample.includes('插画分镜') ||
+            sample.includes('【输出前思考清单】');
+        if (firstSystem.includes('ComfyUI API 格式工作流的动态参数定位器') || /comfyWorkflowAssistant/i.test(extHint)) {
+            taskLabel = '柏宝绘-工作流配置';
+        } else if (!isStoryboardAutoTag && /charAnchors|外貌提取|外观提取|角色锚点/i.test(`${extHint}\n${sample}`)) {
+            taskLabel = '柏宝绘-角色外观提取';
+        } else if (/漫画|MOSS\s*分镜|pages\[\]/i.test(sample)) {
+            taskLabel = '柏宝绘-漫画分镜';
+        }
+        return {
+            sourceId: 'other-ext',
+            sourceLabel: '柏宝绘',
+            taskLabel,
+            badgeClass: 'stti-badge-aux',
+        };
+    }
+
+    // 4.2 墨韵校样 / 正文重写·审校工作台 (SillyTavern-Auto-Rewrite-Studio)
+    if ((origin.knownTier2Key === 'auto-rewrite-studio' && !origin.isMainChatHostFlow) || (isAutoRewritePrompt && !origin.isMainChatHostFlow)) {
+        let taskLabel = '墨韵校样-审校任务';
+        if (/ai-analyzer/i.test(extHint) || firstSystem.includes('资深文学盲审评委') || firstSystem.includes('文字核查总编') || sample.includes('<verdict>')) {
+            taskLabel = '墨韵校样-对比盲审';
+        } else if (/critic-engine/i.test(extHint) || firstSystem.includes('小说主审编辑') || /审稿修改单|毒舌去AI味审校编辑|只审稿、不代写全文/.test(sample)) {
+            taskLabel = '墨韵校样-审稿评析';
+        } else if (/rewriter/i.test(extHint) || /重写阶段最高优先级覆盖指令|双模型重写阶段指令|彻底重写本轮正文|AI 味偏重/.test(sample)) {
+            taskLabel = '墨韵校样-正文重写';
+        }
+        return {
+            sourceId: 'other-ext',
+            sourceLabel: '墨韵校样',
+            taskLabel,
+            badgeClass: 'stti-badge-aux',
+        };
+    }
+
+    // 4.3 记忆增强表格 (st-memory-enhancement)
+    if ((origin.knownTier2Key === 'memory-enhancement' && !origin.isMainChatHostFlow) || (isMemoryTablePrompt && !origin.isMainChatHostFlow)) {
+        let taskLabel = '记忆表格-填表更新';
+        if (isMemoryTablePrompt || /重整理|重新生成完整表格|rebuild/i.test(`${extHint}\n${sample}`)) {
+            taskLabel = '记忆表格-重建/整理';
+        } else if (/总结|摘要|summary/i.test(sample)) {
+            taskLabel = '记忆表格-总结';
+        }
+        return {
+            sourceId: 'other-ext',
+            sourceLabel: '记忆表格',
+            taskLabel,
+            badgeClass: 'stti-badge-aux',
+        };
+    }
+
+    // 4.4 Horae - 时光记忆 (SillyTavern-Horae)
+    if ((origin.knownTier2Key === 'horae' && !origin.isMainChatHostFlow) || (isHoraePrompt && !origin.isMainChatHostFlow)) {
+        let taskLabel = 'Horae-时光任务';
+        if (kind === 'embedding') {
+            taskLabel = 'Horae-向量嵌入';
+        } else if (kind === 'rerank') {
+            taskLabel = 'Horae-记忆重排';
+        } else if (/queryRewrite|查询重写/i.test(`${extHint}\n${sample}`)) {
+            taskLabel = 'Horae-Query重写';
+        } else if (sample.includes('禁止输出 agenda/costume/location/atmosphere/characters') || /scanHistory/i.test(extHint)) {
+            taskLabel = 'Horae-历史扫描';
+        } else if (/compressSelectedTimelineEvents/i.test(extHint) || /事件压缩|时光压缩|合并以下事件/.test(sample)) {
+            taskLabel = 'Horae-时光压缩';
+        } else if (/analyzeMessageWithAI/i.test(extHint)) {
+            taskLabel = 'Horae-消息分析';
+        } else if (sample.includes('<horaesummary>') || /总结|摘要|summary/i.test(sample)) {
+            taskLabel = 'Horae-记忆总结';
+        }
+        return {
+            sourceId: 'other-ext',
+            sourceLabel: 'Horae',
+            taskLabel,
+            badgeClass: 'stti-badge-aux',
+        };
+    }
+
+    // 4.5 构画 (ST-SevenDaysCal)
+    if ((origin.knownTier2Key === 'sevendayscal' && !origin.isMainChatHostFlow) || (isSevenDaysCalPrompt && !origin.isMainChatHostFlow)) {
+        let taskLabel = '构画-剧情助手';
+        if (isSevenDaysCalPrompt || /第三方叙事记录员|时间锚点:/.test(sample)) {
+            taskLabel = '构画-记忆摘要';
+        } else if (/大纲|outline/i.test(`${extHint}\n${sample}`)) {
+            taskLabel = '构画-大纲推演';
+        } else if (/小剧场|theater/i.test(`${extHint}\n${sample}`)) {
+            taskLabel = '构画-小剧场';
+        } else if (/日程|黄历|事件线|almanac|calendar|dashed/i.test(`${extHint}\n${sample}`)) {
+            taskLabel = '构画-日程/事件线';
+        } else if (/账本|ledger/i.test(`${extHint}\n${sample}`)) {
+            taskLabel = '构画-状态记录';
+        }
+        return {
+            sourceId: 'other-ext',
+            sourceLabel: '构画',
+            taskLabel,
+            badgeClass: 'stti-badge-aux',
+        };
+    }
+
+    // 4.6 Amily2号助手 (ST-Amily2-Chat-Optimisation)
+    if (origin.knownTier2Key === 'amily2' && !origin.isMainChatHostFlow) {
+        let taskLabel = 'Amily2-辅助任务';
+        if (kind === 'embedding') {
+            taskLabel = 'Amily2-向量嵌入';
+        } else if (kind === 'rerank') {
+            taskLabel = 'Amily2-记忆重排';
+        } else if (/JqyhApi|PlotOpt/i.test(extHint)) {
+            taskLabel = 'Amily2-剧情优化';
+        } else if (/NccsApi|TableModule|table-/i.test(extHint)) {
+            taskLabel = 'Amily2-表格管理';
+        } else if (/Ngms_api|NeiGe|summarizer|progressive-memory|historiograph/i.test(extHint)) {
+            taskLabel = 'Amily2-记忆总结';
+        } else if (/SybdApi|SuperMemory|Hanlinyuan|rag-/i.test(extHint)) {
+            taskLabel = 'Amily2-超级记忆/检索';
+        } else if (/cwb_|CharacterWorldBook/i.test(extHint)) {
+            taskLabel = 'Amily2-角色世界书';
+        } else if (/auto-char-card/i.test(extHint)) {
+            taskLabel = 'Amily2-角色卡生成';
+        } else if (/ConcurrentApi/i.test(extHint)) {
+            taskLabel = 'Amily2-并发任务';
+        }
+        return {
+            sourceId: 'other-ext',
+            sourceLabel: 'Amily2',
+            taskLabel,
+            badgeClass: 'stti-badge-aux',
+        };
+    }
+
+    // 5. 向量 / 重排（其他插件或酒馆原生）
     if (kind === 'embedding') {
         return {
             sourceId: 'vector',
@@ -417,7 +629,7 @@ export function classifyRequest(ctx) {
         };
     }
 
-    // 4. 其他第三方扩展自动识别
+    // 6. 其他第三方扩展自动识别
     // - 排除酒馆主对话宿主流程（如预设/快捷按钮扩展触发 Generate / sendStreamingRequest / finishGenerating）
     // - 排除经酒馆后端发送且开启 stream: true 的正文请求（酒馆 openai.js 对 quiet 后台任务恒设 stream: false，
     //   避免预设扩展异步包装 window.fetch 断栈后把主对话正文误归进「向量/其他」）

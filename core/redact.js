@@ -582,6 +582,8 @@ export function sanitizePayload(value, options = {}, depth = 0) {
                 ...sanitizePayload(val, options, depth + 1),
                 data: `[已折叠 ${val.data.length} 字符 base64]`,
             };
+        } else if ((lower === 'b64_json' || lower === 'image_base64' || lower === 'audio_base64') && typeof val === 'string' && val.length > 512) {
+            out[key] = `[已折叠 ${val.length} 字符 base64]`;
         } else {
             out[key] = sanitizePayload(val, options, depth + 1);
         }

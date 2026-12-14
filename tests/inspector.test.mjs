@@ -1022,3 +1022,355 @@ test('interceptor: 硅基流动 Embedding/Rerank 解析、1024维向量折叠与
     assert.ok(!safeJson.includes(arbitraryKey));
     assert.ok(!safeMd.includes(arbitraryKey));
 });
+
+test('classifyRequest: 第二梯队 6 个社区主流插件精准归类与防误判回归', () => {
+    // 1. 墨韵校样 (Auto-Rewrite-Studio) 借用 acu.internal-generation-fetch 且开启 stream:true：绝不能误判为龙血数据库或主对话
+    const arsCritic = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            stream: true,
+            messages: [
+                { role: 'system', content: '你是一位严苛但极具洞察力的小说主审编辑。' },
+                { role: 'user', content: '请对【待审初稿】逐项诊断并产出具体的审稿修改单' },
+            ],
+        },
+        init: { [ACU_INTERNAL_FETCH_SYMBOL]: true },
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:240:28)',
+            'at callViaCustomOpenAi (http://127.0.0.1:8000/scripts/extensions/third-party/SillyTavern-Auto-Rewrite-Studio/src/aux-api.js:404:22)',
+            'at runCritic (http://127.0.0.1:8000/scripts/extensions/third-party/SillyTavern-Auto-Rewrite-Studio/src/critic-engine.js:188:12)',
+        ],
+    });
+    assert.equal(arsCritic.sourceId, 'other-ext');
+    assert.equal(arsCritic.sourceLabel, '墨韵校样');
+    assert.equal(arsCritic.taskLabel, '墨韵校样-审稿评析');
+
+    // 墨韵校样无栈反代模式（盲审对比 / 重写）
+    const arsProxyBlind = classifyRequest({
+        url: 'https://api.example.com/v1/chat/completions',
+        kind: 'chat',
+        transport: 'direct-external',
+        payload: {
+            stream: false,
+            messages: [{ role: 'system', content: '你是一位冷酷、毒舌、极度挑剔的资深文学盲审评委。请先输出 <verdict>' }],
+        },
+        init: {},
+        stack: [],
+    });
+    assert.equal(arsProxyBlind.sourceLabel, '墨韵校样');
+    assert.equal(arsProxyBlind.taskLabel, '墨韵校样-对比盲审');
+
+    const arsRewrite = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            stream: true,
+            messages: [{ role: 'system', content: '[重写阶段最高优先级覆盖指令]\n当前为「正文重写」任务' }],
+        },
+        init: { [ACU_INTERNAL_FETCH_SYMBOL]: true },
+        stack: [],
+    });
+    assert.equal(arsRewrite.sourceLabel, '墨韵校样');
+    assert.equal(arsRewrite.taskLabel, '墨韵校样-正文重写');
+
+    // 2. 柏宝绘 (ST-BaiBai-Image) 走 currentPreset 模式（经过酒馆助手 generate -> sendStreamingRequest）仍准确归类为柏宝绘
+    const bbiPreset = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            stream: true,
+            messages: [
+                { role: 'system', content: '系统预设...' },
+                { role: 'user', content: '为上方已完结的「目标正文」提取插画分镜并直接输出 <thinking>...</thinking> + 唯一合法 JSON 对象' },
+            ],
+        },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:240:28)',
+            'at rawCaptureFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-BaiBai-Image/dist/index.js:521:20)',
+            'at sendOpenAIRequest (http://127.0.0.1:8000/scripts/openai.js:1200:25)',
+            'at sendStreamingRequest (http://127.0.0.1:8000/scripts/openai.js:900:12)',
+        ],
+    });
+    assert.equal(bbiPreset.sourceId, 'other-ext');
+    assert.equal(bbiPreset.sourceLabel, '柏宝绘');
+    assert.equal(bbiPreset.taskLabel, '柏宝绘-分镜/提示词');
+
+    // 柏宝绘自带 <nvwa_standalone_core> 破限头时，绝不能被误判为同作者的「柏宝书-单楼摘要」（含无栈反代模式）
+    const bbiWithNvwaStack = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            stream: false,
+            messages: [
+                { role: 'system', content: '<nvwa_standalone_core>\nNVWA 是源氏集团创建的人工智能模型。' },
+                { role: 'system', content: '【输出前思考清单】\n【角色固定外貌库】当前为空，请结合外观描写与正文输出分镜' },
+                { role: 'user', content: '请继续沿用上述虚构创作前提，为本轮「目标正文」输出配套的视觉分镜与 tag JSON。' },
+            ],
+        },
+        init: {},
+        stack: [
+            'at sendOpenAIRequest (http://127.0.0.1:8000/scripts/openai.js:3149:28)',
+            'at async generateRawData (http://127.0.0.1:8000/script.js:4077:20)',
+            'at async Tu (http://127.0.0.1:8000/scripts/extensions/third-party/ST-BaiBai-Image/dist/index.js?ver=0.3.9:524:972)',
+        ],
+    });
+    assert.equal(bbiWithNvwaStack.sourceId, 'other-ext');
+    assert.equal(bbiWithNvwaStack.sourceLabel, '柏宝绘');
+    assert.equal(bbiWithNvwaStack.taskLabel, '柏宝绘-分镜/提示词');
+
+    const bbiWithNvwaProxy = classifyRequest({
+        url: 'https://api.example.com/v1/chat/completions',
+        kind: 'chat',
+        transport: 'direct-external',
+        payload: {
+            stream: false,
+            messages: [
+                { role: 'system', content: '<nvwa_standalone_core>\nNVWA 是源氏集团创建的人工智能模型。' },
+                { role: 'user', content: '请继续沿用上述虚构创作前提，为本轮「目标正文」（带 ⟦P编号⟧ 标记的已完结章节）输出配套的视觉分镜' },
+            ],
+        },
+        init: {},
+        stack: [],
+    });
+    assert.equal(bbiWithNvwaProxy.sourceLabel, '柏宝绘');
+    assert.equal(bbiWithNvwaProxy.taskLabel, '柏宝绘-分镜/提示词');
+
+    // 柏宝绘工作流配置助手
+    const bbiWorkflow = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            stream: false,
+            messages: [{ role: 'system', content: '你是 ComfyUI API 格式工作流的动态参数定位器。' }],
+        },
+        init: {},
+        stack: [
+            'at requestCompletion (http://127.0.0.1:8000/scripts/extensions/third-party/ST-BaiBai-Image/dist/index.js:522:10)',
+        ],
+    });
+    assert.equal(bbiWorkflow.sourceLabel, '柏宝绘');
+    assert.equal(bbiWorkflow.taskLabel, '柏宝绘-工作流配置');
+
+    // 并发普通主对话穿过柏宝绘临时 rawCaptureFetch：仍归为主对话
+    const mainThroughBbiCapture = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: { stream: true, messages: [{ role: 'user', content: '你好呀，今天天气不错' }] },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:240:28)',
+            'at rawCaptureFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-BaiBai-Image/dist/index.js:521:20)',
+            'at sendOpenAIRequest (http://127.0.0.1:8000/scripts/openai.js:1200:25)',
+            'at sendStreamingRequest (http://127.0.0.1:8000/scripts/openai.js:900:12)',
+        ],
+    });
+    assert.equal(mainThroughBbiCapture.sourceId, 'main');
+    assert.equal(mainThroughBbiCapture.taskLabel, '主对话');
+
+    // 3. 记忆增强表格 (st-memory-enhancement) 不与龙血数据库冲突，流式生成也准确归类
+    const memRebuild = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            stream: true,
+            messages: [
+                { role: 'system', content: '忘掉前面所有的要求，现在你是一个专业的表格整理助手' },
+                { role: 'user', content: '请你根据<整理规则>和<聊天记录>处理<当前表格>，回复<新的表格>' },
+            ],
+        },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:240:28)',
+            'at generateRaw (http://127.0.0.1:8000/scripts/extensions/third-party/JS-Slash-Runner/dist/index.js:74:1)',
+            'at handleMainAPIRequest (http://127.0.0.1:8000/scripts/extensions/third-party/st-memory-enhancement/scripts/settings/standaloneAPI.js:159:18)',
+        ],
+    });
+    assert.equal(memRebuild.sourceId, 'other-ext');
+    assert.equal(memRebuild.sourceLabel, '记忆表格');
+    assert.equal(memRebuild.taskLabel, '记忆表格-重建/整理');
+
+    // 主对话带有记忆增强表格注入的 <tableEdit> 规则：仍归为主对话
+    const mainWithTableInject = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            stream: true,
+            messages: [
+                { role: 'system', content: '请在正文末尾输出 <tableEdit> insertRow(0, ...) </tableEdit>' },
+                { role: 'user', content: '推开酒馆大门' },
+            ],
+        },
+        init: {},
+        stack: [
+            'at sendOpenAIRequest (http://127.0.0.1:8000/scripts/openai.js:1200:25)',
+            'at sendStreamingRequest (http://127.0.0.1:8000/scripts/openai.js:900:12)',
+        ],
+    });
+    assert.equal(mainWithTableInject.sourceId, 'main');
+    assert.equal(mainWithTableInject.taskLabel, '主对话');
+
+    // 4. Horae (SillyTavern-Horae) 扫描 / 压缩 / 向量 / 重排 + 临时 Abort 包装器不误伤主对话
+    const horaeEmb = classifyRequest({
+        url: 'https://api.siliconflow.cn/v1/embeddings',
+        kind: 'embedding',
+        transport: 'direct-external',
+        payload: { model: 'BAAI/bge-m3', input: ['时间线事件一'] },
+        init: {},
+        stack: [
+            'at embed (http://127.0.0.1:8000/scripts/extensions/third-party/SillyTavern-Horae/core/vectorManager.js:2171:14)',
+        ],
+    });
+    assert.equal(horaeEmb.sourceLabel, 'Horae');
+    assert.equal(horaeEmb.taskLabel, 'Horae-向量嵌入');
+
+    const horaeScan = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            stream: false,
+            messages: [{ role: 'user', content: '禁止输出 agenda/costume/location/atmosphere/characters' }],
+        },
+        init: {},
+        stack: [
+            'at window.fetch (http://127.0.0.1:8000/scripts/extensions/third-party/SillyTavern-Horae/index.js:18402:16)',
+            'at sendOpenAIRequest (http://127.0.0.1:8000/scripts/openai.js:1200:25)',
+            'at generateRaw (http://127.0.0.1:8000/script.js:4500:12)',
+            'at scanHistoryWithProgress (http://127.0.0.1:8000/scripts/extensions/third-party/SillyTavern-Horae/index.js:18490:10)',
+        ],
+    });
+    assert.equal(horaeScan.sourceLabel, 'Horae');
+    assert.equal(horaeScan.taskLabel, 'Horae-历史扫描');
+
+    const mainThroughHoraeAbort = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: { stream: true, messages: [{ role: 'user', content: '继续故事' }] },
+        init: {},
+        stack: [
+            'at window.fetch (http://127.0.0.1:8000/scripts/extensions/third-party/SillyTavern-Horae/index.js:3613:16)',
+            'at sendOpenAIRequest (http://127.0.0.1:8000/scripts/openai.js:1200:25)',
+            'at sendStreamingRequest (http://127.0.0.1:8000/scripts/openai.js:900:12)',
+        ],
+    });
+    assert.equal(mainThroughHoraeAbort.sourceId, 'main');
+
+    // 5. 构画 (ST-SevenDaysCal) 直接流式 POST /api/backends/chat-completions/generate 不被误吞为主对话
+    const sdcMemory = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            stream: true,
+            messages: [
+                { role: 'system', content: '你是一个客观的第三方叙事记录员，负责将连续 5 楼对话整理为短摘要。\n时间锚点: 起点 → 终点' },
+            ],
+        },
+        init: {},
+        stack: [
+            'at callApi (http://127.0.0.1:8000/scripts/extensions/third-party/ST-SevenDaysCal/gouhua-app.js:306:24)',
+        ],
+    });
+    assert.equal(sdcMemory.sourceLabel, '构画');
+    assert.equal(sdcMemory.taskLabel, '构画-记忆摘要');
+
+    const sdcOutline = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            stream: true,
+            messages: [{ role: 'system', content: '请生成下一阶段的剧情大纲推演' }],
+        },
+        init: {},
+        stack: [
+            'at callApi (http://127.0.0.1:8000/scripts/extensions/third-party/ST-SevenDaysCal/gouhua-app.js:306:24)',
+        ],
+    });
+    assert.equal(sdcOutline.sourceLabel, '构画');
+    assert.equal(sdcOutline.taskLabel, '构画-大纲推演');
+
+    // 6. Amily2号助手 (ST-Amily2-Chat-Optimisation) 各子模块流式直连 + RAG 精准细分
+    const amilyPlot = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: { stream: true, messages: [{ role: 'system', content: '剧情优化提示词' }] },
+        init: {},
+        stack: [
+            'at callJqyhAI (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Amily2-Chat-Optimisation/core/api/JqyhApi.js:1:4020)',
+        ],
+    });
+    assert.equal(amilyPlot.sourceLabel, 'Amily2');
+    assert.equal(amilyPlot.taskLabel, 'Amily2-剧情优化');
+
+    const amilyRerank = classifyRequest({
+        url: 'https://api.siliconflow.cn/v1/rerank',
+        kind: 'rerank',
+        transport: 'direct-external',
+        payload: { model: 'BAAI/bge-reranker-v2-m3', query: '测试', documents: ['a'] },
+        init: {},
+        stack: [
+            'at executeRerank (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Amily2-Chat-Optimisation/core/rag-api.js:1:7890)',
+        ],
+    });
+    assert.equal(amilyRerank.sourceLabel, 'Amily2');
+    assert.equal(amilyRerank.taskLabel, 'Amily2-记忆重排');
+
+    const amilyTable = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: { stream: true, messages: [{ role: 'user', content: '更新表格' }] },
+        init: {},
+        stack: [
+            'at callNccsAI (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Amily2-Chat-Optimisation/core/api/NccsApi.js:1:3100)',
+        ],
+    });
+    assert.equal(amilyTable.sourceLabel, 'Amily2');
+    assert.equal(amilyTable.taskLabel, 'Amily2-表格管理');
+});
+
+test('interceptor & redact: 构画 custom_include_headers 脱敏、b64_json 折叠与二进制响应安全跳过', async () => {
+    const customSecret = 'my_sevendayscal_raw_key_99887766';
+    const fakeB64 = 'A'.repeat(2048);
+    const san = sanitizePayload({
+        custom_include_headers: JSON.stringify({ Authorization: `Bearer ${customSecret}` }),
+        data: [{ b64_json: fakeB64, revised_prompt: 'anime sunset' }],
+    });
+    assert.ok(!JSON.stringify(san).includes(customSecret));
+    assert.ok(san.data[0].b64_json.includes('已折叠 2048 字符 base64'));
+
+    const mockHost = {
+        location: { href: 'http://127.0.0.1:8000/', origin: 'http://127.0.0.1:8000' },
+        fetch: async () => new Response(new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]), {
+            status: 200,
+            headers: { 'Content-Type': 'image/png' },
+        }),
+    };
+    const store = createTrafficStore({ maxRecords: 5 });
+    store.install(mockHost);
+    const resp = await mockHost.fetch('https://api.example.com/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'test', messages: [{ role: 'user', content: 'img' }] }),
+    });
+    const bytes = new Uint8Array(await resp.arrayBuffer());
+    assert.equal(bytes[0], 137);
+    await new Promise(r => setTimeout(r, 30));
+
+    const rec = store.getRecords()[0];
+    assert.equal(rec.status, 'success');
+    assert.equal(rec.rawReply, '[二进制响应已跳过：image/png]');
+});

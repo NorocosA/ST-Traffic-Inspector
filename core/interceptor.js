@@ -175,6 +175,30 @@ export function createTrafficStore(initialOptions = {}) {
                 return;
             }
 
+            // 非文本二进制响应保护（如图片/音频/压缩包），跳过 UTF-8 文本解码避免内存膨胀与乱码
+            if (/^(image|audio|video)\/|application\/(octet-stream|zip|pdf)/i.test(contentType)) {
+                try { await clonedResp.body?.cancel?.(); } catch { /* ignore */ }
+                const finishedAt = Date.now();
+                const summary = `[二进制响应已跳过：${contentType}]`;
+                updateRecord(rec, {
+                    status: clonedResp.ok ? 'success' : 'error',
+                    httpStatus: clonedResp.status,
+                    httpStatusText: clonedResp.statusText || '',
+                    finishedAt,
+                    durationMs: finishedAt - rec.startedAt,
+                    responseContentType: contentType,
+                    rawReply: clonedResp.ok ? summary : '',
+                    cleanReply: clonedResp.ok ? summary : '',
+                    reasoning: '',
+                    toolCalls: [],
+                    usage: null,
+                    finishReason: '',
+                    errorMessage: clonedResp.ok ? '' : `HTTP ${clonedResp.status} ${clonedResp.statusText}`,
+                    rawResponsePreview: summary,
+                });
+                return;
+            }
+
             // 非流式响应（或错误响应）
             const text = await clonedResp.text();
             const finishedAt = Date.now();
