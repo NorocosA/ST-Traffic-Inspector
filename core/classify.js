@@ -657,7 +657,7 @@ export function classifyRequest(ctx) {
             taskLabel = '故事神谕-剧情参谋';
         } else if (sample.includes('<CharBrief>') || sample.includes('<CharDraft>') || /锻造工序|角色工坊/i.test(sample)) {
             taskLabel = '故事神谕-角色工坊';
-        } else if (/diagnose|诊断模式/i.test(`${extHint}\n${sample.slice(0, 600)}`)) {
+        } else if (/diagnose|诊断模式|MVU 变量修复助手|【自动诊断】/i.test(`${extHint}\n${sample}`)) {
             taskLabel = '故事神谕-状态诊断';
         } else if (/soScan|scanLore|世界书模式|世界书扫描/i.test(`${extHint}\n${sample.slice(0, 600)}`)) {
             taskLabel = '故事神谕-世界书';
@@ -774,6 +774,27 @@ export function classifyRequest(ctx) {
             sourceId: 'other-ext',
             sourceLabel: '卢克之光',
             taskLabel,
+            badgeClass: 'stti-badge-aux',
+        };
+    }
+
+    // 4.8b GG缓存探针 (GG跳蛋缓存等脚本通过隐藏 about:blank iframe 发的 [[PG_CACHE_CTRL:probe=1,...]]，不误伤带 replay=1 的真实主对话)
+    if (/\[\[PG_CACHE_CTRL:[^\]]*\bprobe=1\b/i.test(sample)) {
+        return {
+            sourceId: 'other-ext',
+            sourceLabel: 'GG缓存',
+            taskLabel: 'GG缓存-探针',
+            badgeClass: 'stti-badge-aux',
+        };
+    }
+
+    // 4.8c MagVarUpdate (MVU 变量更新脚本，经酒馆助手静默生成发出；放在故事神谕之后避免吞掉故事神谕 MVU 自动诊断)
+    const isMagVarUpdateStack = Array.isArray(stack) && stack.some(l => /MagVarUpdate/i.test(String(l)));
+    if (isMagVarUpdateStack && !origin.isMainChatHostFlow) {
+        return {
+            sourceId: 'other-ext',
+            sourceLabel: 'MVU 变量更新',
+            taskLabel: 'MVU-变量更新',
             badgeClass: 'stti-badge-aux',
         };
     }

@@ -1581,6 +1581,90 @@ test('classifyRequest: 第二梯队 6 个社区主流插件精准归类与防误
     const oracleFixThink = splitInlineThinkBlocks('<fix_think>第1句存在重复开头，需收紧。</fix_think>\n<FixedReply>晨光洒在木屋窗台。</FixedReply>');
     assert.equal(oracleFixThink.reasoning, '第1句存在重复开头，需收紧。');
     assert.equal(oracleFixThink.contentWithoutThink, '<FixedReply>晨光洒在木屋窗台。</FixedReply>');
+
+    // 故事神谕 MVU 自动诊断（走 callDirect，提示词含 MVU 变量修复助手 / 【自动诊断】）
+    const oracleMvuDiag = classifyRequest({
+        url: 'http://172.19.0.1:18080/v1/chat/completions',
+        kind: 'chat',
+        transport: 'direct-external',
+        payload: {
+            stream: false,
+            messages: [
+                { role: 'system', content: '你是一个用于 SillyTavern 角色扮演的 MVU 变量修复助手。玩家的状态由 MVU 框架追踪' },
+                { role: 'user', content: '【自动诊断】最新一条 AI 回复里带有变量更新区块。' },
+            ],
+        },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:335:27)',
+            'at async callDirect (http://127.0.0.1:8000/scripts/extensions/third-party/story-oracle/index.js:87134:17)',
+        ],
+    });
+    assert.equal(oracleMvuDiag.sourceLabel, '故事神谕');
+    assert.equal(oracleMvuDiag.taskLabel, '故事神谕-状态诊断');
+
+    // 11. GG缓存探针 ([[PG_CACHE_CTRL:probe=1,...]]) 精准归类，且绝不误伤附带 replay=1 的真实主对话
+    const ggProbe = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            stream: true,
+            model: 'pg-gemini-4-argon',
+            messages: [{
+                role: 'user',
+                content: '[[PG_CACHE_CTRL:probe=1,scope=one,slot=1,hint=flight,age=52,alt=0,ms=5,ts=1797264300503,st=1797264300503,sage=52,m=gemini-4-argon]]',
+            }],
+        },
+        init: {},
+        stack: [],
+        sourceHint: 'about-blank-iframe',
+    });
+    assert.equal(ggProbe.sourceId, 'other-ext');
+    assert.equal(ggProbe.sourceLabel, 'GG缓存');
+    assert.equal(ggProbe.taskLabel, 'GG缓存-探针');
+
+    const mainWithGgReplay = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            stream: true,
+            model: 'pg-gemini-4-argon',
+            messages: [
+                { role: 'system', content: '角色卡设定...' },
+                { role: 'user', content: '继续剧情\n[[PG_CACHE_CTRL:replay=1,slot=1,keep=1,strict=0,clear=0]]' },
+            ],
+        },
+        init: {},
+        stack: [
+            'at sendOpenAIRequest (http://127.0.0.1:8000/scripts/openai.js:3075:22)',
+            'at sendStreamingRequest (http://127.0.0.1:8000/script.js:6095:20)',
+        ],
+    });
+    assert.equal(mainWithGgReplay.sourceId, 'main');
+    assert.equal(mainWithGgReplay.taskLabel, '主对话');
+
+    // 12. MagVarUpdate (MVU 变量更新，经酒馆助手静默生成发出) 独立归类
+    const mvuUpdate = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            stream: false,
+            model: 'pg-gemini-3.8-flash',
+            messages: [{ role: 'user', content: '请根据最新对话更新变量 <UpdateVariable>' }],
+        },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:335:27)',
+            'at async JF (http://127.0.0.1:8000/scripts/extensions/third-party/JS-Slash-Runner/dist/index.js:663:4731)',
+            'at async https://testingcf.jsdelivr.net/gh/MagicalAstrogy/MagVarUpdate/artifact/bundle.js:2:414227',
+        ],
+    });
+    assert.equal(mvuUpdate.sourceId, 'other-ext');
+    assert.equal(mvuUpdate.sourceLabel, 'MVU 变量更新');
+    assert.equal(mvuUpdate.taskLabel, 'MVU-变量更新');
 });
 
 test('interceptor & redact: 构画 custom_include_headers 脱敏、b64_json 折叠与二进制响应安全跳过', async () => {

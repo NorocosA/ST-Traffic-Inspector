@@ -61,17 +61,63 @@ const store = createTrafficStore({
 });
 store.install(window);
 
-// 1b. 自动监听酒馆助手同源脚本 iframe (TH-script--*)，捕获脚本内直接调用的裸 fetch（如狐忆 Embedding/Rerank、卢克之光副 API）
-function attachScriptIframe(iframe) {
+// 1b. 自动监听所有同源 iframe（包括酒馆助手脚本 TH-script--*、楼层美化 TH-message--* 以及插件动态创建的无 id about:blank 隐藏 iframe 如 GG缓存探针）
+const origIframeContentWindowGetter = (() => {
+    try {
+        const desc = typeof HTMLIFrameElement !== 'undefined'
+            ? Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'contentWindow')
+            : null;
+        return typeof desc?.get === 'function' ? desc.get : null;
+    } catch {
+        return null;
+    }
+})();
+
+function deriveIframeHint(iframe) {
+    const iframeId = String(iframe?.id || iframe?.name || '').trim();
+    if (iframeId) return iframeId;
+    const src = String(iframe?.getAttribute?.('src') || '').trim().toLowerCase();
+    return src === 'about:blank' ? 'about-blank-iframe' : 'same-origin-iframe';
+}
+
+function tryInstallOnIframeWindow(win, iframe) {
+    if (!win || win === window) return;
+    try {
+        if (typeof win.fetch === 'function') {
+            store.install(win, { sourceHint: deriveIframeHint(iframe) });
+        }
+    } catch {
+        // 忽略跨域 SecurityError 或已销毁 iframe
+    }
+}
+
+function installIframeContentWindowHook() {
+    if (!origIframeContentWindowGetter || typeof HTMLIFrameElement === 'undefined') return;
+    try {
+        const desc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'contentWindow');
+        if (!desc?.configurable) return;
+        Object.defineProperty(HTMLIFrameElement.prototype, 'contentWindow', {
+            configurable: true,
+            enumerable: desc.enumerable,
+            get() {
+                const win = origIframeContentWindowGetter.call(this);
+                tryInstallOnIframeWindow(win, this);
+                return win;
+            },
+        });
+    } catch {
+        // 环境不支持重定义 contentWindow getter 时自动回退到 MutationObserver
+    }
+}
+
+function attachSameOriginIframe(iframe) {
     if (!iframe || iframe.tagName !== 'IFRAME') return;
-    const iframeId = String(iframe.id || iframe.name || '');
-    if (!iframeId.startsWith('TH-script--')) return;
     const tryInstall = () => {
         try {
-            const win = iframe.contentWindow;
-            if (win && typeof win.fetch === 'function') {
-                store.install(win, { sourceHint: iframeId });
-            }
+            const win = origIframeContentWindowGetter
+                ? origIframeContentWindowGetter.call(iframe)
+                : iframe.contentWindow;
+            tryInstallOnIframeWindow(win, iframe);
         } catch {
             // 忽略跨域或已销毁 iframe
         }
@@ -84,13 +130,14 @@ function attachScriptIframe(iframe) {
 }
 
 function startScriptIframeWatcher() {
+    installIframeContentWindowHook();
     if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
     const scan = (root) => {
         if (!root) return;
-        if (root.tagName === 'IFRAME') attachScriptIframe(root);
+        if (root.tagName === 'IFRAME') attachSameOriginIframe(root);
         else if (typeof root.querySelectorAll === 'function') {
-            for (const f of root.querySelectorAll('iframe[id^="TH-script--"]')) {
-                attachScriptIframe(f);
+            for (const f of root.querySelectorAll('iframe')) {
+                attachSameOriginIframe(f);
             }
         }
     };
