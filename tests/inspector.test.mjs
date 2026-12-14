@@ -1340,6 +1340,51 @@ test('classifyRequest: 第二梯队 6 个社区主流插件精准归类与防误
     });
     assert.equal(amilyTable.sourceLabel, 'Amily2');
     assert.equal(amilyTable.taskLabel, 'Amily2-表格管理');
+
+    // 7. 狐神抚预设内置脚本 (xuanhu_* / 真实提示词签名) 副任务识别 + <think_fox(~)> / <lk_cot> 内联思考块拆分
+    const foxJudge = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            stream: false,
+            messages: [{ role: 'system', content: '你是狐神抚，现在要执行【五狐裁决】。\n【五狐分身】\n天狐【高傲、严谨】' }],
+        },
+        init: {},
+        stack: [
+            'at sendOpenAIRequest (http://127.0.0.1:8000/scripts/openai.js:3149:28)',
+            'at async generateRawData (http://127.0.0.1:8000/script.js:4077:20)',
+        ],
+    });
+    assert.equal(foxJudge.sourceId, 'other-ext');
+    assert.equal(foxJudge.sourceLabel, '狐神抚');
+    assert.equal(foxJudge.taskLabel, '狐神抚-五狐裁决');
+
+    const foxSummary = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            stream: false,
+            messages: [{ role: 'system', content: '你是全文大总结模型。\n你的任务只有一个：把聊天记录整理成完整剧情总结。' }],
+        },
+        init: {},
+        stack: [],
+    });
+    assert.equal(foxSummary.sourceLabel, '狐神抚');
+    assert.equal(foxSummary.taskLabel, '狐神抚-全文大总结');
+
+    const foxThink = splitInlineThinkBlocks('<think_fox>角色内心预演与导演检查</think_fox>\n<content>月光照在庭院里。</content>');
+    assert.equal(foxThink.reasoning, '角色内心预演与导演检查');
+    assert.equal(foxThink.contentWithoutThink, '<content>月光照在庭院里。</content>');
+
+    const foxTildeThink = splitInlineThinkBlocks('<think_fox~>带波浪号的狐神抚思维链</think_fox~>\n<content>晨雾渐渐散去。</content>');
+    assert.equal(foxTildeThink.reasoning, '带波浪号的狐神抚思维链');
+    assert.equal(foxTildeThink.contentWithoutThink, '<content>晨雾渐渐散去。</content>');
+
+    const lkThink = splitInlineThinkBlocks('<lk_cot>卢克之光思维链步骤</lk_cot>\n真正的故事正文。');
+    assert.equal(lkThink.reasoning, '卢克之光思维链步骤');
+    assert.equal(lkThink.contentWithoutThink, '真正的故事正文。');
 });
 
 test('interceptor & redact: 构画 custom_include_headers 脱敏、b64_json 折叠与二进制响应安全跳过', async () => {

@@ -611,6 +611,56 @@ export function classifyRequest(ctx) {
         };
     }
 
+    // 4.7 狐神抚预设内置脚本副任务（🦊玄狐・狐神撫，支持 generation_id 与真实提示词签名双重识别；排除主对话注入块）
+    const genId = typeof payload?.generation_id === 'string' ? payload.generation_id : '';
+    const isFoxJudgePrompt = sample.includes('你是狐神抚，现在要执行【五狐裁决】') || sample.includes('【五狐分身】');
+    const isFoxSummaryPrompt = firstSystem.includes('你是全文大总结模型。') || sample.includes('【大总结提示词');
+    const isFoxBeatPrompt =
+        sample.includes('你是用户画像深度分析师') ||
+        sample.includes('你是用户偏好分析师') ||
+        (sample.includes('用户对刚生成的AI回复不满意') && sample.includes('狐神抚'));
+    const isFoxMemoryExtractPrompt = sample.includes('【狐忆提取详细程度控制】');
+    const isFoxParallelPrompt =
+        sample.includes('【平行世界思考 · 核心规则】') ||
+        sample.includes('【平行世界生成前思考】');
+    const isFoxOutlinePrompt = sample.includes('【狐构跨模块补充资料');
+    const isFoxAuxPrompt =
+        !origin.isMainChatHostFlow && (
+            isFoxJudgePrompt ||
+            isFoxSummaryPrompt ||
+            isFoxBeatPrompt ||
+            isFoxMemoryExtractPrompt ||
+            isFoxParallelPrompt ||
+            isFoxOutlinePrompt
+        );
+
+    if (/^xuanhu_/i.test(genId) || isFoxAuxPrompt) {
+        let taskLabel = '狐神抚-副任务';
+        if (/^xuanhu_fox_judge/i.test(genId) || isFoxJudgePrompt) {
+            taskLabel = '狐神抚-五狐裁决';
+        } else if (/^xuanhu_full_summary/i.test(genId) || isFoxSummaryPrompt) {
+            taskLabel = '狐神抚-全文大总结';
+        } else if (/^xuanhu_outline_generate/i.test(genId) || isFoxOutlinePrompt) {
+            taskLabel = '狐神抚-狐构大纲';
+        } else if (/^xuanhu_beat_mode/i.test(genId) || isFoxBeatPrompt) {
+            taskLabel = '狐神抚-拷打/偏好分析';
+        } else if (/^xuanhu_fox_memory/i.test(genId) || isFoxMemoryExtractPrompt) {
+            taskLabel = '狐神抚-狐忆分析';
+        } else if (/^xuanhu_fox_push/i.test(genId)) {
+            taskLabel = '狐神抚-狐忆推进';
+        } else if (/^xuanhu_husou_search/i.test(genId)) {
+            taskLabel = '狐神抚-狐搜';
+        } else if (/^xuanhu_parallel_world/i.test(genId) || isFoxParallelPrompt) {
+            taskLabel = '狐神抚-平行世界';
+        }
+        return {
+            sourceId: 'other-ext',
+            sourceLabel: '狐神抚',
+            taskLabel,
+            badgeClass: 'stti-badge-aux',
+        };
+    }
+
     // 5. 向量 / 重排（其他插件或酒馆原生）
     if (kind === 'embedding') {
         return {
