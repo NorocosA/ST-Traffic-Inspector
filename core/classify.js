@@ -185,7 +185,7 @@ function samplePayloadText(payload) {
 /**
  * 将常见第二梯队第三方扩展目录名归一化为固定标识键。
  * @param {string} lowerName
- * @returns {'baibai-image' | 'auto-rewrite-studio' | 'memory-enhancement' | 'horae' | 'sevendayscal' | 'amily2' | ''}
+ * @returns {'baibai-image' | 'auto-rewrite-studio' | 'memory-enhancement' | 'horae' | 'sevendayscal' | 'amily2' | 'story-oracle' | ''}
  */
 function identifyKnownTier2Ext(lowerName) {
     if (!lowerName) return '';
@@ -195,6 +195,7 @@ function identifyKnownTier2Ext(lowerName) {
     if (/horae/i.test(lowerName)) return 'horae';
     if (/sevendayscal|gouhua/i.test(lowerName)) return 'sevendayscal';
     if (/amily2/i.test(lowerName)) return 'amily2';
+    if (/story-oracle/i.test(lowerName)) return 'story-oracle';
     return '';
 }
 
@@ -304,6 +305,15 @@ function resolveOriginatorFromStack(stack) {
             }
             continue;
         }
+        if (/story-oracle/i.test(lower)) {
+            // 排除故事神谕小剧场常驻透明 fetch 旁观帧 (soThrFetchObserverInstall -> wrapped)，避免误抢其他脚本/插件的外部直连请求
+            const isOracleObserverOnly = hostSenderIdx < 0 &&
+                /\bwrapped\b/.test(line) &&
+                !candidateLines.some(l => /story-oracle/i.test(l) && /\b(callDirect|streamDirect|callProfile|callProfileStream|soModeSend|soThrPreset|generateReply|runFix|diagnose|soScan)\b/i.test(l));
+            if (isOracleObserverOnly) {
+                continue;
+            }
+        }
         deepestThirdParty = name;
         knownTier2Key = identifyKnownTier2Ext(lower);
         const escapedFolder = m[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -382,8 +392,16 @@ export function classifyRequest(ctx) {
     const isSevenDaysCalPrompt =
         firstSystem.includes('你是一个客观的第三方叙事记录员') && sample.includes('时间锚点:');
 
+    const isStoryOraclePrompt =
+        sample.includes('<FixedReply>') ||
+        sample.includes('<fix_think>') ||
+        sample.includes('<FixedSpan>') ||
+        sample.includes('<StorySequence>') ||
+        (sample.includes('<StoryPlan>') && /引导方案|当前故事|铺垫/.test(sample)) ||
+        (sample.includes('<CharBrief>') && sample.includes('<CharDraft>'));
+
     // 1. 龙血玄黄·数据库 (AlbusKen/shujuku)
-    // 注意：部分第三方插件（如 墨韵校样 Auto-Rewrite-Studio）也会借用 Symbol.for('acu.internal-generation-fetch')
+    // 注意：部分第三方插件（如 墨韵校样 Auto-Rewrite-Studio、故事神谕 Story Oracle）也会借用 Symbol.for('acu.internal-generation-fetch')
     // 以避免被 shujuku 的零层拦截器劫持，因此仅在调用栈未指向其他扩展且非其他插件专属提示词时，才将 isAcuSymbol 归为龙血数据库。
     const isTrustedAcuSymbol =
         isAcuSymbol &&
@@ -391,7 +409,8 @@ export function classifyRequest(ctx) {
         !origin.thirdPartyExt &&
         !origin.isBaiBaiOrigin &&
         !origin.isLwbOrigin &&
-        !isAutoRewritePrompt;
+        !isAutoRewritePrompt &&
+        !isStoryOraclePrompt;
     const isAcuCrossfireProxy =
         (kind === 'rerank' && typeof payload?.instruction === 'string' && /纪要条目|交火/.test(payload.instruction)) ||
         /交火模式纪要索引召回/.test(sample);
@@ -622,6 +641,30 @@ export function classifyRequest(ctx) {
         return {
             sourceId: 'other-ext',
             sourceLabel: 'Amily2',
+            taskLabel,
+            badgeClass: 'stti-badge-aux',
+        };
+    }
+
+    // 4.6b 故事神谕 (Story Oracle) — 放行小剧场/直连流式发包，避免被主对话流式兜底或 acu Symbol 误判
+    if ((origin.knownTier2Key === 'story-oracle' && !origin.isMainChatHostFlow) || (isStoryOraclePrompt && !origin.isMainChatHostFlow)) {
+        let taskLabel = '故事神谕-剧情问答';
+        if (sample.includes('<FixedReply>') || sample.includes('<fix_think>') || sample.includes('<FixedSpan>') || /runFix|fixReply|applyFix|校正模式/i.test(`${extHint}\n${sample.slice(0, 600)}`)) {
+            taskLabel = '故事神谕-校正';
+        } else if (/soThr|theater|小剧场/i.test(`${extHint}\n${sample.slice(0, 600)}`)) {
+            taskLabel = '故事神谕-小剧场';
+        } else if (sample.includes('<StoryPlan>') || sample.includes('<StorySequence>')) {
+            taskLabel = '故事神谕-剧情参谋';
+        } else if (sample.includes('<CharBrief>') || sample.includes('<CharDraft>') || /锻造工序|角色工坊/i.test(sample)) {
+            taskLabel = '故事神谕-角色工坊';
+        } else if (/diagnose|诊断模式/i.test(`${extHint}\n${sample.slice(0, 600)}`)) {
+            taskLabel = '故事神谕-状态诊断';
+        } else if (/soScan|scanLore|世界书模式|世界书扫描/i.test(`${extHint}\n${sample.slice(0, 600)}`)) {
+            taskLabel = '故事神谕-世界书';
+        }
+        return {
+            sourceId: 'other-ext',
+            sourceLabel: '故事神谕',
             taskLabel,
             badgeClass: 'stti-badge-aux',
         };

@@ -233,7 +233,7 @@ export function detectServerTransformHints(payload, transport) {
 }
 
 /**
- * 从原始正文中拆分内联 <think> / <thinking> / <think_nya> / <think_fox(~)> / <lk_cot> / <thought> 思考块（保留原始全文不丢任何字符）。
+ * 从原始正文中拆分内联 <think> / <thinking> / <think_nya> / <think_fox(~)> / <lk_cot> / <fix_think> / <thought> 思考块（保留原始全文不丢任何字符）。
  * @param {string} rawText
  * @param {string} existingReasoning
  * @returns {{ reasoning: string, contentWithoutThink: string }}
@@ -243,7 +243,7 @@ export function splitInlineThinkBlocks(rawText, existingReasoning = '') {
         return { reasoning: existingReasoning, contentWithoutThink: '' };
     }
     const found = [];
-    const cleaned = rawText.replace(/<(think|thinking|think_nya|think_fox~?|lk_cot|thought)(?=[\s>])[^>]*>([\s\S]*?)<\/\1>/gi, (_, tag, inner) => {
+    const cleaned = rawText.replace(/<(think|thinking|think_nya|think_fox~?|lk_cot|fix_think|thought)(?=[\s>])[^>]*>([\s\S]*?)<\/\1>/gi, (_, tag, inner) => {
         if (inner && inner.trim()) {
             found.push(inner.trim());
         }

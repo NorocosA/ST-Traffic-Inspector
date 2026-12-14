@@ -1524,6 +1524,63 @@ test('classifyRequest: 第二梯队 6 个社区主流插件精准归类与防误
     });
     assert.equal(lukerScanner.sourceLabel, '卢克之光');
     assert.equal(lukerScanner.taskLabel, '卢克之光-词表扫描');
+
+    // 10. 故事神谕 (Story Oracle) 适配：小剧场流式 + acu Symbol 不误判为主对话/龙血数据库，透明旁观层不抢他家直连请求，<fix_think> 拆分
+    const oracleFix = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            stream: true,
+            messages: [
+                { role: 'system', content: '输出格式（硬性）：只输出 <FixedReply>…</FixedReply>，先在 <fix_think> 里诊断。' },
+                { role: 'user', content: '待校正正文' },
+            ],
+        },
+        init: { [ACU_INTERNAL_FETCH_SYMBOL]: true },
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:335:27)',
+            'at callDirect (http://127.0.0.1:8000/scripts/extensions/third-party/story-oracle/index.js:87134:20)',
+        ],
+    });
+    assert.equal(oracleFix.sourceId, 'other-ext');
+    assert.equal(oracleFix.sourceLabel, '故事神谕');
+    assert.equal(oracleFix.taskLabel, '故事神谕-校正');
+
+    const oracleTheaterProxy = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            stream: true,
+            messages: [{ role: 'system', content: '请作为小剧场 IF 叙事者推进支线。' }],
+        },
+        init: { [ACU_INTERNAL_FETCH_SYMBOL]: true },
+        stack: [
+            'at soThrPresetSend (http://127.0.0.1:8000/scripts/extensions/third-party/story-oracle/index.js:8200:14)',
+        ],
+    });
+    assert.equal(oracleTheaterProxy.sourceLabel, '故事神谕');
+    assert.equal(oracleTheaterProxy.taskLabel, '故事神谕-小剧场');
+
+    // 故事神谕小剧场常驻透明 fetch 旁观帧 (wrapped) 不能抢走其他插件的外部直连请求
+    const extThroughOracleObserver = classifyRequest({
+        url: 'https://api.example.com/v1/chat/completions',
+        kind: 'chat',
+        transport: 'direct-external',
+        payload: { stream: false, messages: [{ role: 'user', content: 'ping' }] },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:335:27)',
+            'at wrapped (http://127.0.0.1:8000/scripts/extensions/third-party/story-oracle/index.js:7007:20)',
+            'at eval (about:srcdoc:10:5)',
+        ],
+    });
+    assert.notEqual(extThroughOracleObserver.sourceLabel, '故事神谕');
+
+    const oracleFixThink = splitInlineThinkBlocks('<fix_think>第1句存在重复开头，需收紧。</fix_think>\n<FixedReply>晨光洒在木屋窗台。</FixedReply>');
+    assert.equal(oracleFixThink.reasoning, '第1句存在重复开头，需收紧。');
+    assert.equal(oracleFixThink.contentWithoutThink, '<FixedReply>晨光洒在木屋窗台。</FixedReply>');
 });
 
 test('interceptor & redact: 构画 custom_include_headers 脱敏、b64_json 折叠与二进制响应安全跳过', async () => {
