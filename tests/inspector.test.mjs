@@ -1471,6 +1471,59 @@ test('classifyRequest: 第二梯队 6 个社区主流插件精准归类与防误
     });
     assert.equal(foxIframeRerank.sourceLabel, '狐神抚');
     assert.equal(foxIframeRerank.taskLabel, '狐神抚-狐忆重排');
+
+    // 9. 卢克之光 V12.3 副 API（main_swap / st_profile / custom）：支持 __ar6SubApi、[AR6_SUB_INTERNAL] 与调用栈识别
+    const lukerPreWash = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            stream: false,
+            messages: [
+                { role: 'system', content: '请执行前置隐喻替换清洗。\n[AR6_SUB_INTERNAL]' },
+                { role: 'user', content: '待处理段落' },
+            ],
+        },
+        init: { __ar6SubApi: true },
+        stack: [
+            'at subApiRawFetch (about:srcdoc:3033:1200)',
+            'at subApiCallOnce (about:srcdoc:3033:5500)',
+        ],
+    });
+    assert.equal(lukerPreWash.sourceId, 'other-ext');
+    assert.equal(lukerPreWash.sourceLabel, '卢克之光');
+    assert.equal(lukerPreWash.taskLabel, '卢克之光-副API前置清洗');
+
+    const lukerPostDeWater = classifyRequest({
+        url: 'https://api.example.com/v1/chat/completions',
+        kind: 'chat',
+        transport: 'direct-external',
+        payload: {
+            stream: false,
+            messages: [
+                { role: 'system', content: '请对以下文本执行去清水化与润色还原。\n[AR6_SUB_INTERNAL]' },
+                { role: 'user', content: '初稿正文' },
+            ],
+        },
+        init: {},
+        stack: [],
+    });
+    assert.equal(lukerPostDeWater.sourceLabel, '卢克之光');
+    assert.equal(lukerPostDeWater.taskLabel, '卢克之光-副API去清水化');
+
+    const lukerScanner = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            stream: false,
+            messages: [{ role: 'system', content: '[AR6_WH_SCANNER_V1]\n扫描敏感词表' }],
+        },
+        init: { __ar6SubApi: true },
+        stack: [],
+    });
+    assert.equal(lukerScanner.sourceLabel, '卢克之光');
+    assert.equal(lukerScanner.taskLabel, '卢克之光-词表扫描');
 });
 
 test('interceptor & redact: 构画 custom_include_headers 脱敏、b64_json 折叠与二进制响应安全跳过', async () => {

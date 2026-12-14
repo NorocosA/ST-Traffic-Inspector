@@ -695,11 +695,38 @@ export function classifyRequest(ctx) {
         };
     }
 
-    // 4.8 卢克之光 (TH-script iframe 内发起的直连副 API / 向量 / 重排请求)
-    if (/卢克之光|luker/i.test(String(sourceHint || '')) && !origin.isMainChatHostFlow) {
+    // 4.8 卢克之光 (副 API 前置清洗 / 去清水化 / 战术破甲 / 词表扫描 / 连通测试，支持 __ar6SubApi、调用栈、iframe 与提示词四重识别)
+    const isLukerSubApiInit = Boolean(init && typeof init === 'object' && init.__ar6SubApi);
+    const isLukerSubApiStack = Array.isArray(stack) && stack.some(l =>
+        /\b(subApiRawFetch|subApiCallOnce|subApiSendViaStProxy|subApiSendRequestSingle|subApiRunPool)\b/.test(String(l)),
+    );
+    const isLukerSubApiPrompt =
+        sample.includes('[AR6_SUB_INTERNAL]') ||
+        sample.includes('[AR6_WH_SCANNER_V1]');
+    const isLukerIframeHint = /卢克之光|luker/i.test(String(sourceHint || ''));
+
+    if (
+        isLukerSubApiInit ||
+        isLukerSubApiStack ||
+        isLukerSubApiPrompt ||
+        (isLukerIframeHint && !origin.isMainChatHostFlow)
+    ) {
         let taskLabel = '卢克之光-副API';
-        if (kind === 'embedding') taskLabel = '卢克之光-向量';
-        else if (kind === 'rerank') taskLabel = '卢克之光-重排';
+        if (kind === 'embedding') {
+            taskLabel = '卢克之光-向量';
+        } else if (kind === 'rerank') {
+            taskLabel = '卢克之光-重排';
+        } else if (sample.includes('[AR6_WH_SCANNER_V1]')) {
+            taskLabel = '卢克之光-词表扫描';
+        } else if (sample.length < 400 && /\b(ok|pong|ping|test)\b|连通|测试/i.test(sample)) {
+            taskLabel = '卢克之光-副API测试';
+        } else if (/战术|破甲|拒答|诊断|撞墙|tact/i.test(sample)) {
+            taskLabel = '卢克之光-战术破甲';
+        } else if (/还原|去清水|润色|解包|恢复|后置|unmask/i.test(sample)) {
+            taskLabel = '卢克之光-副API去清水化';
+        } else if (/脱敏|掩码|前置|隐喻|替换|清洗|洗白|状态栏/i.test(sample)) {
+            taskLabel = '卢克之光-副API前置清洗';
+        }
         return {
             sourceId: 'other-ext',
             sourceLabel: '卢克之光',
