@@ -584,6 +584,24 @@ export function sanitizePayload(value, options = {}, depth = 0) {
             };
         } else if ((lower === 'b64_json' || lower === 'image_base64' || lower === 'audio_base64') && typeof val === 'string' && val.length > 512) {
             out[key] = `[已折叠 ${val.length} 字符 base64]`;
+        } else if (lower === 'data' && typeof val === 'string' && val.length > 512 && typeof value.format === 'string') {
+            out[key] = `[已折叠 ${val.length} 字符 ${value.format} base64]`;
+        } else if (
+            (lower === 'image' || lower === 'mask' || lower === 'reference_image') &&
+            typeof val === 'string' &&
+            val.length > 512 &&
+            /^[A-Za-z0-9+/=\r\n_-]+$/.test(val.slice(0, 128))
+        ) {
+            out[key] = `[已折叠 ${val.length} 字符 base64]`;
+        } else if (
+            (lower === 'reference_image_multiple' || lower === 'director_reference_images' || lower === 'reference_images' || lower === 'images') &&
+            Array.isArray(val)
+        ) {
+            out[key] = val.map(item =>
+                typeof item === 'string' && item.length > 512 && /^[A-Za-z0-9+/=\r\n_-]+$/.test(item.slice(0, 128))
+                    ? `[已折叠 ${item.length} 字符 base64]`
+                    : sanitizePayload(item, options, depth + 1),
+            );
         } else {
             out[key] = sanitizePayload(val, options, depth + 1);
         }

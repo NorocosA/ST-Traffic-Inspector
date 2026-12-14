@@ -34,7 +34,7 @@ export function matchAiEndpoint(rawUrl, method = 'GET') {
 
     const transport = isSameOrigin ? 'tavern-backend' : 'direct-external';
 
-    // 1. 酒馆后端生成、向量与 CORS 代理端点 (/proxy/https://...)
+    // 1. 酒馆后端生成、向量、生图与 CORS 代理端点 (/proxy/https://...)
     if (isSameOrigin) {
         if (pathname === '/api/backends/chat-completions/generate') {
             return { capture: true, transport, kind: 'chat' };
@@ -50,6 +50,13 @@ export function matchAiEndpoint(rawUrl, method = 'GET') {
         }
         if (/^\/api\/vectors\/(query|insert|list|retrieve)/i.test(pathname)) {
             return { capture: true, transport, kind: 'embedding' };
+        }
+        if (
+            pathname === '/api/sd/comfy/generate' ||
+            pathname === '/api/sd/generate' ||
+            pathname === '/api/novelai/generate-image'
+        ) {
+            return { capture: true, transport, kind: 'image' };
         }
         if (/^\/api\/(openai|google|openrouter|deepseek|volcengine|minimax)\/.*generate/i.test(pathname)) {
             return { capture: true, transport, kind: 'chat' };
@@ -88,6 +95,14 @@ export function matchAiEndpoint(rawUrl, method = 'GET') {
     }
     if (/\/rerank\/?$/i.test(pathname)) {
         return { capture: true, transport, kind: 'rerank' };
+    }
+    if (
+        /\/ai\/generate-image\/?$/i.test(pathname) ||
+        /\/ai\/encode-vibe\/?$/i.test(pathname) ||
+        /\/images\/(generations|edits)\/?$/i.test(pathname) ||
+        /\/sdapi\/v1\/(txt2img|img2img)\/?$/i.test(pathname)
+    ) {
+        return { capture: true, transport, kind: 'image' };
     }
 
     return { capture: false, transport, kind: 'other' };
@@ -190,6 +205,7 @@ function samplePayloadText(payload) {
 function identifyKnownTier2Ext(lowerName) {
     if (!lowerName) return '';
     if (/st-baibai-image|baibai-image/i.test(lowerName)) return 'baibai-image';
+    if (/st-baibai-inkwell|baibai-inkwell/i.test(lowerName)) return 'baibai-inkwell';
     if (/auto-rewrite-studio/i.test(lowerName)) return 'auto-rewrite-studio';
     if (/st-memory-enhancement|memory-enhancement/i.test(lowerName)) return 'memory-enhancement';
     if (/horae/i.test(lowerName)) return 'horae';
@@ -377,9 +393,17 @@ export function classifyRequest(ctx) {
         sample.includes('【角色固定外貌库】') ||
         sample.includes('[NovelAI 4.5/V5 Prompt Specification]') ||
         sample.includes('[COMPANION ILLUSTRATION') ||
+        sample.includes('你是外貌 tag 转换器') ||
+        sample.includes('你是严谨的漫画分镜师与生图提示词编写员') ||
+        /【本次只重写第\s*\d+\s*张的提示词】/.test(sample) ||
         firstSystem.includes('你是 ComfyUI API 格式工作流的动态参数定位器') ||
         sample.includes('角色参考：柏宝书本次未提供') ||
         (sample.includes('提取插画分镜') && sample.includes('<thinking>'));
+
+    const isBaiBaiInkwellPrompt =
+        sample.includes('<rewrite_reasoning_protocol>') ||
+        sample.includes('你是小说与角色扮演文本改写助手。你必须按用户标注返回段落级替换补丁') ||
+        sample.includes('请根据标注生成当前楼层的段落替换补丁。');
 
     const isMemoryTablePrompt =
         firstSystem.includes('现在你是一个专业的表格整理助手') ||
@@ -410,6 +434,8 @@ export function classifyRequest(ctx) {
         !origin.isBaiBaiOrigin &&
         !origin.isLwbOrigin &&
         !isAutoRewritePrompt &&
+        !isBaiBaiImagePrompt &&
+        !isBaiBaiInkwellPrompt &&
         !isStoryOraclePrompt;
     const isAcuCrossfireProxy =
         (kind === 'rerank' && typeof payload?.instruction === 'string' && /纪要条目|交火/.test(payload.instruction)) ||
@@ -440,9 +466,13 @@ export function classifyRequest(ctx) {
     // 2. 柏宝书 (ST-BaiBai-Book)
     // 严格区分“柏宝书后台任务”、“同作者柏宝绘 (ST-BaiBai-Image，同样使用 <nvwa_standalone_core> 破限头)”
     // 以及“柏宝书注入到主对话中的私密简报/旁注说明”，禁止用宽泛关键词 '柏宝书' 匹配。
-    const isBaiBaiImageCandidate = origin.knownTier2Key === 'baibai-image' || isBaiBaiImagePrompt;
+    const isBaiBaiSiblingCandidate =
+        origin.knownTier2Key === 'baibai-image' ||
+        isBaiBaiImagePrompt ||
+        origin.knownTier2Key === 'baibai-inkwell' ||
+        isBaiBaiInkwellPrompt;
     const isBaiBaiTaskPrompt =
-        !isBaiBaiImageCandidate && (
+        !isBaiBaiSiblingCandidate && (
             firstSystem.includes('<nvwa_standalone_core>') ||
             (!hasBaiBaiMainInjection && (
                 sample.includes('你是严谨的剧情记忆整理员') ||
@@ -512,23 +542,51 @@ export function classifyRequest(ctx) {
     // 4. 第二梯队社区主流插件精准识别（含流式直连 /api/backends/chat-completions/generate 放行，避免被主对话流式兜底误吞）
     const extHint = origin.thirdPartyStackHint || '';
 
-    // 4.1 柏宝绘 (ST-BaiBai-Image) — 允许 currentPreset 模式经酒馆助手 generate 走主预设链路时仍准确归类
+    // 4.1 柏宝绘 (ST-BaiBai-Image) — 允许 currentPreset 模式经酒馆助手 generate 走主预设链路时仍准确归类，并支持 ComfyUI / NovelAI 生图端点
     if (origin.knownTier2Key === 'baibai-image' || isBaiBaiImagePrompt) {
         let taskLabel = '柏宝绘-分镜/提示词';
+        const reqUrl = String(ctx.url || '');
         const isStoryboardAutoTag =
             sample.includes('视觉分镜') ||
             sample.includes('插画分镜') ||
             sample.includes('【输出前思考清单】');
-        if (firstSystem.includes('ComfyUI API 格式工作流的动态参数定位器') || /comfyWorkflowAssistant/i.test(extHint)) {
+        if (kind === 'image') {
+            if (/encode-vibe/i.test(reqUrl)) {
+                taskLabel = '柏宝绘-Vibe编码';
+            } else if (/comfy/i.test(reqUrl)) {
+                taskLabel = '柏宝绘-ComfyUI生图';
+            } else if (/generate-image|novelai/i.test(reqUrl)) {
+                taskLabel = '柏宝绘-NovelAI生图';
+            } else {
+                taskLabel = '柏宝绘-生图';
+            }
+        } else if (/回复[“"]ok[”"]两个字符即可/.test(sample)) {
+            taskLabel = '柏宝绘-连通测试';
+        } else if (firstSystem.includes('ComfyUI API 格式工作流的动态参数定位器') || /comfyWorkflowAssistant/i.test(extHint)) {
             taskLabel = '柏宝绘-工作流配置';
-        } else if (!isStoryboardAutoTag && /charAnchors|外貌提取|外观提取|角色锚点/i.test(`${extHint}\n${sample}`)) {
+        } else if (/【本次只重写第\s*\d+\s*张的提示词】/.test(sample) || /requestSlotTag|slotPlan/i.test(extHint)) {
+            taskLabel = '柏宝绘-提示词重写';
+        } else if (!isStoryboardAutoTag && /charAnchors|外貌提取|外观提取|角色锚点|你是外貌\s*tag\s*转换器/i.test(`${extHint}\n${sample}`)) {
             taskLabel = '柏宝绘-角色外观提取';
-        } else if (/漫画|MOSS\s*分镜|pages\[\]/i.test(sample)) {
+        } else if (/漫画|MOSS\s*分镜|pages\[\]|你是严谨的漫画分镜师/i.test(sample)) {
             taskLabel = '柏宝绘-漫画分镜';
         }
         return {
             sourceId: 'other-ext',
             sourceLabel: '柏宝绘',
+            taskLabel,
+            badgeClass: 'stti-badge-aux',
+        };
+    }
+
+    // 4.1b 柏宝砚 (ST-BaiBai-Inkwell) — 楼层段落级精修改写，避免与同作者柏宝书破限头碰撞
+    if ((origin.knownTier2Key === 'baibai-inkwell' && !origin.isMainChatHostFlow) || (isBaiBaiInkwellPrompt && !origin.isMainChatHostFlow)) {
+        const taskLabel = /回复[“"]ok[”"]两个字符即可/.test(sample)
+            ? '柏宝砚-连通测试'
+            : '柏宝砚-段落改写';
+        return {
+            sourceId: 'other-ext',
+            sourceLabel: '柏宝砚',
             taskLabel,
             badgeClass: 'stti-badge-aux',
         };
@@ -813,6 +871,14 @@ export function classifyRequest(ctx) {
             sourceId: 'vector',
             sourceLabel: '记忆召回',
             taskLabel: '结果重排 (Rerank)',
+            badgeClass: 'stti-badge-aux',
+        };
+    }
+    if (kind === 'image') {
+        return {
+            sourceId: 'other-ext',
+            sourceLabel: '图像生成',
+            taskLabel: '生图请求',
             badgeClass: 'stti-badge-aux',
         };
     }

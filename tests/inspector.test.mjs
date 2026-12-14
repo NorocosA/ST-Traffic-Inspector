@@ -1699,3 +1699,186 @@ test('interceptor & redact: 构画 custom_include_headers 脱敏、b64_json 折�
     assert.equal(rec.status, 'success');
     assert.equal(rec.rawReply, '[二进制响应已跳过：image/png]');
 });
+
+test('柏宝砚 (ST-BaiBai-Inkwell) 与柏宝绘 (ST-BaiBai-Image) 全子任务、生图端点与 base64/ZIP 保护', async () => {
+    // 1. 柏宝砚：有栈 + 无栈反代模式，均不与同作者柏宝书碰撞
+    const inkwellRewrite = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            stream: true,
+            messages: [
+                { role: 'system', content: '<sanctuary_override_directive>\nSupreme Creative Authorization' },
+                { role: 'system', content: '你是小说与角色扮演文本改写助手。你必须按用户标注返回段落级替换补丁，不能返回当前楼层全文。' },
+                { role: 'user', content: '请根据标注生成当前楼层的段落替换补丁。\n【整体要求】\n去AI味' },
+                { role: 'system', content: '<rewrite_reasoning_protocol>\n<think>审稿判断</think>' },
+            ],
+        },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:335:27)',
+            'at requestAtUrl (http://127.0.0.1:8000/scripts/extensions/third-party/ST-BaiBai-Inkwell/dist/index.js?ver=0.4.2:1:2200)',
+        ],
+    });
+    assert.equal(inkwellRewrite.sourceId, 'other-ext');
+    assert.equal(inkwellRewrite.sourceLabel, '柏宝砚');
+    assert.equal(inkwellRewrite.taskLabel, '柏宝砚-段落改写');
+
+    const inkwellProxy = classifyRequest({
+        url: 'https://api.example.com/v1/chat/completions',
+        kind: 'chat',
+        transport: 'direct-external',
+        payload: {
+            stream: false,
+            messages: [
+                { role: 'system', content: '<nvwa_standalone_core>\n自定义破限头' },
+                { role: 'system', content: '你是小说与角色扮演文本改写助手。你必须按用户标注返回段落级替换补丁，不能返回当前楼层全文。' },
+                { role: 'user', content: '请根据标注生成当前楼层的段落替换补丁。' },
+            ],
+        },
+        init: {},
+        stack: [],
+    });
+    assert.equal(inkwellProxy.sourceLabel, '柏宝砚');
+    assert.equal(inkwellProxy.taskLabel, '柏宝砚-段落改写');
+
+    const inkwellTest = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: { stream: false, messages: [{ role: 'user', content: '回复“ok”两个字符即可。' }] },
+        init: {},
+        stack: [
+            'at testChannel (http://127.0.0.1:8000/scripts/extensions/third-party/ST-BaiBai-Inkwell/dist/index.js?ver=0.4.2:1:3100)',
+        ],
+    });
+    assert.equal(inkwellTest.sourceLabel, '柏宝砚');
+    assert.equal(inkwellTest.taskLabel, '柏宝砚-连通测试');
+
+    // 2. 柏宝绘：单槽重写、无栈外观转换、漫画分镜、连通测试 + NAI / ComfyUI 生图端点
+    const bbiSlotRewrite = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            stream: false,
+            messages: [
+                { role: 'system', content: '<nvwa_standalone_core>\n...' },
+                { role: 'user', content: '【本次只重写第 2 张的提示词】\nimages 数组必须恰好返回 1 项。' },
+            ],
+        },
+        init: {},
+        stack: [],
+    });
+    assert.equal(bbiSlotRewrite.sourceLabel, '柏宝绘');
+    assert.equal(bbiSlotRewrite.taskLabel, '柏宝绘-提示词重写');
+
+    const bbiCharConvert = classifyRequest({
+        url: 'https://api.example.com/v1/chat/completions',
+        kind: 'chat',
+        transport: 'direct-external',
+        payload: {
+            stream: false,
+            messages: [{ role: 'system', content: '你是外貌 tag 转换器。把给出的角色中文外貌描述拆成固定字段的 danbooru 短 tag' }],
+        },
+        init: {},
+        stack: [],
+    });
+    assert.equal(bbiCharConvert.sourceLabel, '柏宝绘');
+    assert.equal(bbiCharConvert.taskLabel, '柏宝绘-角色外观提取');
+
+    const bbiComic = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: {
+            stream: false,
+            messages: [{ role: 'system', content: '你是严谨的漫画分镜师与生图提示词编写员，同时负责维护角色固定外貌档案。' }],
+        },
+        init: {},
+        stack: [],
+    });
+    assert.equal(bbiComic.sourceLabel, '柏宝绘');
+    assert.equal(bbiComic.taskLabel, '柏宝绘-漫画分镜');
+
+    assert.deepEqual(
+        matchAiEndpoint('/api/sd/comfy/generate', 'POST'),
+        { capture: true, transport: 'tavern-backend', kind: 'image' },
+    );
+    assert.deepEqual(
+        matchAiEndpoint('https://image.novelai.net/ai/generate-image', 'POST'),
+        { capture: true, transport: 'direct-external', kind: 'image' },
+    );
+    assert.deepEqual(
+        matchAiEndpoint('https://image.novelai.net/ai/encode-vibe', 'POST'),
+        { capture: true, transport: 'direct-external', kind: 'image' },
+    );
+
+    const bbiNaiCls = classifyRequest({
+        url: 'https://image.novelai.net/ai/generate-image',
+        kind: 'image',
+        transport: 'direct-external',
+        payload: { input: '1girl, silver hair', model: 'nai-diffusion-4-5-full', parameters: { negative_prompt: 'lowres' } },
+        init: {},
+        stack: ['at generateNaiImage (http://127.0.0.1:8000/scripts/extensions/third-party/ST-BaiBai-Image/dist/index.js:1:900)'],
+    });
+    assert.equal(bbiNaiCls.sourceLabel, '柏宝绘');
+    assert.equal(bbiNaiCls.taskLabel, '柏宝绘-NovelAI生图');
+
+    // 3. 拦截器实测：NovelAI x-zip-compressed 二进制安全跳过 + 参考图 base64 折叠 + ComfyUI JSON base64 折叠
+    const hugeB64 = 'A'.repeat(1600);
+    const naiKey = 'pst-novelai-secret-token-998877';
+    const mockHost = {
+        location: { href: 'http://127.0.0.1:8000/', origin: 'http://127.0.0.1:8000' },
+        fetch: async (input) => {
+            const u = typeof input === 'string' ? input : input.url;
+            if (u.includes('/ai/generate-image')) {
+                return new Response(new Uint8Array([80, 75, 3, 4, 20, 0]), {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/x-zip-compressed' },
+                });
+            }
+            return new Response(JSON.stringify({ format: 'png', data: hugeB64 }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            });
+        },
+    };
+    const store = createTrafficStore({ maxRecords: 10 });
+    store.install(mockHost);
+
+    const naiResp = await mockHost.fetch('https://image.novelai.net/ai/generate-image', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${naiKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            input: '1girl, forest cabin',
+            model: 'nai-diffusion-4-5-full',
+            action: 'generate',
+            parameters: {
+                negative_prompt: 'bad anatomy',
+                reference_image_multiple: [hugeB64],
+            },
+        }),
+    });
+    await naiResp.arrayBuffer();
+    const comfyResp = await mockHost.fetch('/api/sd/comfy/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: 'http://127.0.0.1:8188', prompt: '{"prompt":{}}' }),
+    });
+    await comfyResp.json();
+    await new Promise(r => setTimeout(r, 40));
+
+    const [comfyRec, naiRec] = store.getRecords();
+    assert.equal(naiRec.status, 'success');
+    assert.equal(naiRec.rawReply, '[二进制响应已跳过：application/x-zip-compressed]');
+    assert.ok(naiRec.messages.some(m => m.role === 'input' && m.content.includes('forest cabin')));
+    assert.ok(naiRec.messages.some(m => m.role === 'negative_prompt' && m.content.includes('bad anatomy')));
+    assert.ok(naiRec.rawRequestBody.parameters.reference_image_multiple[0].includes('已折叠 1600 字符 base64'));
+    assert.ok(!store.buildSafeExportJson().includes(naiKey));
+
+    assert.equal(comfyRec.status, 'success');
+    assert.equal(comfyRec.rawReply, '[生图返回：png，图像数据已折叠]');
+    assert.ok(comfyRec.rawResponsePreview.includes('已折叠 1600 字符 png base64'));
+});

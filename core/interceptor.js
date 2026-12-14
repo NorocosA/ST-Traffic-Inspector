@@ -176,8 +176,8 @@ export function createTrafficStore(initialOptions = {}) {
                 return;
             }
 
-            // 非文本二进制响应保护（如图片/音频/压缩包），跳过 UTF-8 文本解码避免内存膨胀与乱码
-            if (/^(image|audio|video)\/|application\/(octet-stream|zip|pdf)/i.test(contentType)) {
+            // 非文本二进制响应保护（如图片/音频/压缩包，含 NovelAI x-zip-compressed），跳过 UTF-8 文本解码避免内存膨胀与乱码
+            if (/^(image|audio|video|binary)\/|application\/(octet-stream|zip|x-zip-compressed|pdf)/i.test(contentType)) {
                 try { await clonedResp.body?.cancel?.(); } catch { /* ignore */ }
                 const finishedAt = Date.now();
                 const summary = `[二进制响应已跳过：${contentType}]`;

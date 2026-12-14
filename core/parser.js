@@ -123,9 +123,12 @@ export function extractRequestInput(payload) {
             pushMsg(c.role || 'user', c.parts ?? c.content);
         }
     } else if (payload.input !== undefined) {
-        // OpenAI Responses API / Embeddings
+        // OpenAI Responses API / Embeddings / NovelAI Image
         if (typeof payload.input === 'string') {
             pushMsg('input', payload.input);
+            if (typeof payload.parameters?.negative_prompt === 'string' && payload.parameters.negative_prompt) {
+                pushMsg('negative_prompt', payload.parameters.negative_prompt);
+            }
         } else if (Array.isArray(payload.input)) {
             for (const item of payload.input) {
                 if (typeof item === 'string') pushMsg('input', item);
@@ -495,6 +498,22 @@ export function parseJsonResponse(data, options = {}) {
     }
     if (Array.isArray(data.embedding?.values)) {
         result.rawText = `[Embedding 向量返回：1 条，维度 ${data.embedding.values.length}]`;
+        return result;
+    }
+    // 6. 生图后端 JSON 返回（ComfyUI ST 代理 / OpenAI Images / SD WebUI）
+    if (typeof data.format === 'string' && typeof data.data === 'string' && data.data.length > 0) {
+        result.rawText = `[生图返回：${data.format}，图像数据已折叠]`;
+        return result;
+    }
+    if (Array.isArray(data.data) && data.data.length > 0 && ('b64_json' in data.data[0] || 'revised_prompt' in data.data[0])) {
+        const revised = data.data.map(item => item?.revised_prompt).filter(Boolean).join('\n');
+        result.rawText = revised
+            ? `[生图返回：${data.data.length} 张图像]\n${revised}`
+            : `[生图返回：${data.data.length} 张图像]`;
+        return result;
+    }
+    if (Array.isArray(data.images) && data.images.length > 0 && typeof data.images[0] === 'string') {
+        result.rawText = `[生图返回：${data.images.length} 张图像]`;
         return result;
     }
     if (typeof data.content === 'string') {
