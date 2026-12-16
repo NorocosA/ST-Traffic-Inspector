@@ -65,16 +65,21 @@
         </section>
 
         <section class="toolbar" id="toolbar">
-            <div class="filters">
-                <button type="button" class="chip active" data-filter="all">全部</button>
-                <button type="button" class="chip" data-filter="main">主对话</button>
-                <button type="button" class="chip" data-filter="baibai">柏宝书</button>
-                <button type="button" class="chip" data-filter="shujuku">龙血数据库</button>
-                <button type="button" class="chip" data-filter="xiaobaix">小白X</button>
-                <button type="button" class="chip" data-filter="aux">向量/其他</button>
-                <button type="button" class="chip" data-filter="error">仅报错</button>
+            <div class="toolbar-main">
+                <div class="filters" id="cat-filters">
+                    <button type="button" class="chip active" data-filter="all">全部<span class="chip-count hidden"></span></button>
+                    <button type="button" class="chip" data-filter="chat">主对话<span class="chip-count hidden"></span></button>
+                    <button type="button" class="chip" data-filter="memory">记忆/数据库<span class="chip-count hidden"></span></button>
+                    <button type="button" class="chip" data-filter="plot">剧情/变量<span class="chip-count hidden"></span></button>
+                    <button type="button" class="chip" data-filter="rewrite">改写/润色<span class="chip-count hidden"></span></button>
+                    <button type="button" class="chip" data-filter="media">生图/语音<span class="chip-count hidden"></span></button>
+                    <button type="button" class="chip" data-filter="vector">向量/重排<span class="chip-count hidden"></span></button>
+                    <button type="button" class="chip" data-filter="probe">探针/其他<span class="chip-count hidden"></span></button>
+                    <button type="button" class="chip" data-filter="error">仅报错<span class="chip-count hidden"></span></button>
+                </div>
+                <input type="search" id="list-search" class="input search" placeholder="筛选模型 / 大类 / 客户端 / 上游域名 / 关键词..." />
             </div>
-            <input type="search" id="list-search" class="input search" placeholder="筛选模型 / 客户端 / 上游域名 / 关键词..." />
+            <div class="source-bar hidden" id="source-bar"></div>
         </section>
 
         <main class="main">

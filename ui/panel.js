@@ -131,7 +131,8 @@ export function createInspectorUI(store, options = {}) {
     let isOpen = false;
     let selectedId = null;
     let activeTab = 'reply'; // 'reply' | 'input' | 'raw' | 'diag'
-    let filterSource = 'all'; // 'all' | 'main' | 'baibai' | 'shujuku' | 'aux' | 'error'
+    let filterCategory = 'all'; // 'all' | 'chat' | 'memory' | 'plot' | 'rewrite' | 'media' | 'vector' | 'probe' | 'error'
+    let filterSourceLabel = 'all'; // 'all' 或具体插件 sourceLabel（动态活跃来源二级筛选）
     let searchQuery = '';
     let msgRoleFilter = 'all';
     let msgSearchQuery = '';
@@ -153,7 +154,7 @@ export function createInspectorUI(store, options = {}) {
     // 简易拖拽支持（统一用 right + top 锚定，免疫酒馆 <=1000px 下 html transform+height:0 导致的 bottom 漂移，并记忆拖拽位置）
     const FAB_POS_KEY = 'stti_fab_pos_v1';
     let fabRight = 18;
-    let fabBottomOffset = 148; // 略高于右下角常见桌宠/双马尾悬浮球，减少重叠
+    let fabBottomOffset = 218; // 略高于右下角常见桌宠/双马尾/初月导演骰子悬浮球，减少重叠
     try {
         const savedPos = JSON.parse(localStorage.getItem(FAB_POS_KEY) || 'null');
         if (savedPos && Number.isFinite(savedPos.right) && Number.isFinite(savedPos.bottom)) {
@@ -245,16 +246,21 @@ export function createInspectorUI(store, options = {}) {
             </div>
 
             <div class="stti-toolbar">
-                <div class="stti-filters">
-                    <button type="button" class="stti-chip active" data-filter="all">全部</button>
-                    <button type="button" class="stti-chip" data-filter="main">主对话</button>
-                    <button type="button" class="stti-chip" data-filter="baibai">柏宝书</button>
-                    <button type="button" class="stti-chip" data-filter="shujuku">龙血数据库</button>
-                    <button type="button" class="stti-chip" data-filter="xiaobaix">小白X</button>
-                    <button type="button" class="stti-chip" data-filter="aux">向量/其他</button>
-                    <button type="button" class="stti-chip" data-filter="error">仅报错</button>
+                <div class="stti-toolbar-main">
+                    <div class="stti-filters" id="stti-cat-filters">
+                        <button type="button" class="stti-chip active" data-filter="all">全部<span class="stti-chip-count"></span></button>
+                        <button type="button" class="stti-chip" data-filter="chat">主对话<span class="stti-chip-count"></span></button>
+                        <button type="button" class="stti-chip" data-filter="memory">记忆/数据库<span class="stti-chip-count"></span></button>
+                        <button type="button" class="stti-chip" data-filter="plot">剧情/变量<span class="stti-chip-count"></span></button>
+                        <button type="button" class="stti-chip" data-filter="rewrite">改写/润色<span class="stti-chip-count"></span></button>
+                        <button type="button" class="stti-chip" data-filter="media">生图/语音<span class="stti-chip-count"></span></button>
+                        <button type="button" class="stti-chip" data-filter="vector">向量/重排<span class="stti-chip-count"></span></button>
+                        <button type="button" class="stti-chip" data-filter="probe">探针/其他<span class="stti-chip-count"></span></button>
+                        <button type="button" class="stti-chip" data-filter="error">仅报错<span class="stti-chip-count"></span></button>
+                    </div>
+                    <input type="search" class="stti-search" id="stti-list-search" placeholder="筛选模型 / 大类 / 插件 / 内容关键词..." />
                 </div>
-                <input type="search" class="stti-search" id="stti-list-search" placeholder="筛选模型 / 任务 / 内容关键词..." />
+                <div class="stti-source-bar stti-hidden" id="stti-source-bar"></div>
             </div>
 
             <div class="stti-body">
@@ -262,7 +268,7 @@ export function createInspectorUI(store, options = {}) {
                     <div class="stti-list" id="stti-list"></div>
                 </aside>
                 <section class="stti-detail" id="stti-detail">
-                    <div class="stti-empty">发送任意消息后，这里会实时展示主对话、柏宝书、龙血数据库等全部请求的完整输入与原始回复。</div>
+                    <div class="stti-empty">发送任意消息后，这里会按大类自动归集主对话、记忆库、剧情/变量、改写、生图/语音及向量重排请求。</div>
                 </section>
             </div>
         </div>
@@ -273,6 +279,8 @@ export function createInspectorUI(store, options = {}) {
     const listEl = overlay.querySelector('#stti-list');
     const detailEl = overlay.querySelector('#stti-detail');
     const listSearchEl = overlay.querySelector('#stti-list-search');
+    const catFiltersEl = overlay.querySelector('#stti-cat-filters');
+    const sourceBarEl = overlay.querySelector('#stti-source-bar');
     const toggleBtn = overlay.querySelector('[data-action="toggle-capture"]');
 
     /**
@@ -337,25 +345,89 @@ export function createInspectorUI(store, options = {}) {
     window.visualViewport?.addEventListener('resize', applyDynamicLayout, { passive: true });
     applyDynamicLayout();
 
-    function getFilteredRecords() {
+    function getRecordCategoryId(r) {
+        if (r?.categoryId) return r.categoryId;
+        if (r?.sourceId === 'main') return r.taskLabel === '对话 / 静默生成' ? 'plot' : 'chat';
+        if (r?.sourceId === 'baibai' || r?.sourceId === 'shujuku') return 'memory';
+        if (r?.sourceId === 'xiaobaix') return 'plot';
+        if (r?.sourceId === 'vector') return 'vector';
+        return 'probe';
+    }
+
+    function getFilteredRecords(opts = {}) {
+        const catFilter = opts.category ?? filterCategory;
+        const srcFilter = opts.sourceLabel ?? filterSourceLabel;
         const all = store.getRecords();
         const kw = searchQuery.trim().toLowerCase();
         return all.filter(r => {
-            if (filterSource === 'main' && r.sourceId !== 'main') return false;
-            if (filterSource === 'baibai' && r.sourceId !== 'baibai') return false;
-            if (filterSource === 'shujuku' && r.sourceId !== 'shujuku') return false;
-            if (filterSource === 'xiaobaix' && r.sourceId !== 'xiaobaix') return false;
-            if (filterSource === 'aux' && !['vector', 'other-ext'].includes(r.sourceId)) return false;
-            if (filterSource === 'error' && r.status !== 'error') return false;
+            if (catFilter === 'error') {
+                if (r.status !== 'error') return false;
+            } else if (catFilter !== 'all') {
+                if (getRecordCategoryId(r) !== catFilter) return false;
+            }
+            if (srcFilter !== 'all' && r.sourceLabel !== srcFilter) return false;
             if (kw) {
                 const tcText = Array.isArray(r.toolCalls) && r.toolCalls.length > 0
                     ? r.toolCalls.map(tc => `${tc?.function?.name || tc?.name || ''} ${String(tc?.function?.arguments ?? tc?.arguments ?? '').slice(0, 600)}`).join(' ')
                     : '';
-                const hay = `${r.model} ${r.sourceLabel} ${r.taskLabel} ${r.errorMessage} ${r.rawReply.slice(0, 600)} ${tcText}`.toLowerCase();
+                const hay = `${r.model} ${r.categoryLabel || ''} ${r.sourceLabel} ${r.taskLabel} ${r.errorMessage} ${r.rawReply.slice(0, 600)} ${tcText}`.toLowerCase();
                 if (!hay.includes(kw)) return false;
             }
             return true;
         });
+    }
+
+    function renderFilterBars() {
+        const all = store.getRecords();
+        const catCounts = { all: all.length, chat: 0, memory: 0, plot: 0, rewrite: 0, media: 0, vector: 0, probe: 0, error: 0 };
+        const sourceCounts = new Map();
+        for (const r of all) {
+            const cid = getRecordCategoryId(r);
+            if (cid in catCounts) catCounts[cid] += 1;
+            if (r.status === 'error') catCounts.error += 1;
+            const sLabel = r.sourceLabel || '未知';
+            if (sLabel !== '识别中') {
+                sourceCounts.set(sLabel, (sourceCounts.get(sLabel) || 0) + 1);
+            }
+        }
+
+        if (filterSourceLabel !== 'all' && !sourceCounts.has(filterSourceLabel)) {
+            filterSourceLabel = 'all';
+        }
+
+        catFiltersEl?.querySelectorAll('.stti-chip').forEach(el => {
+            const key = el.dataset.filter;
+            const count = catCounts[key] ?? 0;
+            const isActive = key === filterCategory;
+            el.classList.toggle('active', isActive);
+            el.classList.toggle('stti-chip-zero', count === 0 && key !== 'all' && !isActive);
+            el.classList.toggle('stti-chip-err-has', key === 'error' && count > 0);
+            const cntEl = el.querySelector('.stti-chip-count');
+            if (cntEl) {
+                cntEl.textContent = count > 0 ? String(count) : '';
+                cntEl.classList.toggle('stti-hidden', count === 0);
+            }
+        });
+
+        // 动态活跃来源二级筛选条：仅在存在非主对话插件或多个不同来源时按需出现，不占空位
+        const hasNonMainSource = [...sourceCounts.keys()].some(k => k !== '主对话');
+        if (!sourceBarEl || sourceCounts.size < 2 || !hasNonMainSource) {
+            sourceBarEl?.classList.add('stti-hidden');
+            return;
+        }
+        sourceBarEl.classList.remove('stti-hidden');
+        const sortedSources = [...sourceCounts.entries()].sort((a, b) => {
+            if (a[0] === '主对话') return -1;
+            if (b[0] === '主对话') return 1;
+            return b[1] - a[1];
+        });
+        sourceBarEl.innerHTML = [
+            '<span class="stti-source-bar-label">活跃来源：</span>',
+            `<button type="button" class="stti-subchip ${filterSourceLabel === 'all' ? 'active' : ''}" data-source-filter="all">全部来源</button>`,
+            ...sortedSources.map(([label, cnt]) =>
+                `<button type="button" class="stti-subchip ${filterSourceLabel === label ? 'active' : ''}" data-source-filter="${escapeHtml(label)}">${escapeHtml(label)}<span class="stti-chip-count">${cnt}</span></button>`,
+            ),
+        ].join('');
     }
 
     function updateFab() {
@@ -397,7 +469,7 @@ export function createInspectorUI(store, options = {}) {
                 : `入${formatChars(r.totalInputChars)} · 出${formatChars(outChars)}`;
 
             return `
-                <div class="stti-item ${active}" data-id="${r.id}">
+                <div class="stti-item ${active}" data-id="${r.id}" data-category="${escapeHtml(getRecordCategoryId(r))}">
                     <div class="stti-item-top">
                         <span class="stti-badge ${escapeHtml(r.badgeClass)}">${escapeHtml(r.taskLabel)}</span>
                         <span class="stti-time">${formatTime(r.startedAt)}</span>
@@ -497,7 +569,7 @@ export function createInspectorUI(store, options = {}) {
         return parts.join('');
     }
 
-    function renderInputTab(r) {
+    function renderInputMsgCards(r) {
         const kw = msgSearchQuery.trim().toLowerCase();
         const totalMsgChars = r.messages.reduce((s, m) => s + m.chars, 0) || 1;
 
@@ -509,10 +581,6 @@ export function createInspectorUI(store, options = {}) {
             }
             return true;
         });
-
-        const paramsStr = Object.entries(r.requestParams || {})
-            .map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`)
-            .join(' | ');
 
         const msgCards = filteredMsgs.map(m => {
             const key = `${r.id}:${m.index}`;
@@ -545,6 +613,25 @@ export function createInspectorUI(store, options = {}) {
                 </div>
             `;
         }).join('');
+
+        return msgCards || '<div class="stti-list-empty">没有匹配该过滤条件的输入消息</div>';
+    }
+
+    function updateInputMsgListOnly() {
+        const listWrap = detailEl.querySelector('#stti-msg-list');
+        if (!listWrap) {
+            renderDetail();
+            return;
+        }
+        const r = getFilteredRecords().find(x => x.id === selectedId);
+        if (!r) return;
+        listWrap.innerHTML = renderInputMsgCards(r);
+    }
+
+    function renderInputTab(r) {
+        const paramsStr = Object.entries(r.requestParams || {})
+            .map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`)
+            .join(' | ');
 
         const toolsBlock = r.tools?.length ? `
             <details class="stti-card">
@@ -599,7 +686,7 @@ export function createInspectorUI(store, options = {}) {
             ${hintsBlock}
             ${customBodyBlock}
             ${toolsBlock}
-            ${msgCards || '<div class="stti-list-empty">没有匹配该过滤条件的输入消息</div>'}
+            <div class="stti-msg-list" id="stti-msg-list" style="display:flex;flex-direction:column;gap:10px;">${renderInputMsgCards(r)}</div>
         `;
     }
 
@@ -627,6 +714,7 @@ export function createInspectorUI(store, options = {}) {
             <div class="stti-card">
                 <div class="stti-card-head"><strong>基础诊断信息</strong></div>
                 <div class="stti-kv">
+                    <div><span>业务大类：</span><strong>${escapeHtml(r.categoryLabel || '探针/其他')}</strong></div>
                     <div><span>来源归类：</span><strong>${escapeHtml(r.sourceLabel)} / ${escapeHtml(r.taskLabel)}</strong></div>
                     <div><span>通道类型：</span><strong>${r.transport === 'tavern-backend' ? '酒馆后端转发 (Same-Origin · 转换前中间层)' : '浏览器直连外部端点 (Direct External · 最终真实报文)'}</strong></div>
                     <div><span>请求地址：</span><code>${escapeHtml(r.url)}</code></div>
@@ -700,6 +788,7 @@ export function createInspectorUI(store, options = {}) {
         toggleBtn.textContent = store.isEnabled() ? '暂停录制' : '恢复录制';
         toggleBtn.classList.toggle('stti-btn-warn', !store.isEnabled());
         if (!isOpen) return;
+        renderFilterBars();
         renderList();
         renderDetail();
     }
@@ -744,10 +833,25 @@ export function createInspectorUI(store, options = {}) {
         }
 
         if (target.dataset.filter) {
-            filterSource = target.dataset.filter;
-            overlay.querySelectorAll('.stti-chip').forEach(el => {
-                el.classList.toggle('active', el.dataset.filter === filterSource);
-            });
+            filterCategory = target.dataset.filter;
+            // 若当前已选的二级来源在新大类下没有记录，自动重置来源筛选避免落入空列表
+            if (filterSourceLabel !== 'all' && getFilteredRecords({ category: filterCategory, sourceLabel: filterSourceLabel }).length === 0) {
+                filterSourceLabel = 'all';
+            }
+            renderFilterBars();
+            renderList();
+            renderDetail();
+            return;
+        }
+
+        if (target.dataset.sourceFilter !== undefined) {
+            filterSourceLabel = target.dataset.sourceFilter;
+            // 若选中的具体插件在当前大类下无记录，自动切回「全部」跨大类展示该插件全部请求
+            if (filterSourceLabel !== 'all' && filterCategory !== 'all' && filterCategory !== 'error' &&
+                getFilteredRecords({ category: filterCategory, sourceLabel: filterSourceLabel }).length === 0) {
+                filterCategory = 'all';
+            }
+            renderFilterBars();
             renderList();
             renderDetail();
             return;
@@ -824,6 +928,7 @@ export function createInspectorUI(store, options = {}) {
         else if (action === 'clear') {
             store.clear();
             selectedId = null;
+            filterSourceLabel = 'all';
             mobileView = 'list';
             modalEl.dataset.mobileView = 'list';
             expandedMsgKeys.clear();
@@ -857,19 +962,14 @@ export function createInspectorUI(store, options = {}) {
     detailEl.addEventListener('change', (e) => {
         if (e.target.id === 'stti-role-filter') {
             msgRoleFilter = e.target.value;
-            renderDetail();
+            updateInputMsgListOnly();
         }
     });
 
     detailEl.addEventListener('input', (e) => {
         if (e.target.id === 'stti-msg-search') {
             msgSearchQuery = e.target.value;
-            renderDetail();
-            const el = detailEl.querySelector('#stti-msg-search');
-            if (el) {
-                el.focus();
-                el.setSelectionRange(el.value.length, el.value.length);
-            }
+            updateInputMsgListOnly();
         }
     });
 
@@ -886,6 +986,7 @@ export function createInspectorUI(store, options = {}) {
         const activeId = document.activeElement?.id;
         if (activeId === 'stti-msg-search' || activeId === 'stti-list-search') {
             updateFab();
+            renderFilterBars();
             renderList();
             return;
         }

@@ -220,11 +220,11 @@ function injectSettingsPanel(openFn) {
                 <div class="stti-settings-body">
                     <label class="checkbox_label">
                         <input type="checkbox" id="stti-opt-enabled" ${cur.enabled ? 'checked' : ''} />
-                        <span>开启旁路抓包（自动脱敏 API Key，兼容柏宝书、龙血数据库与小白X）</span>
+                        <span>开启旁路抓包（按业务大类自动归类，兼容主流酒馆插件与预设，自动脱敏 API Key）</span>
                     </label>
                     <label class="checkbox_label">
                         <input type="checkbox" id="stti-opt-fab" ${cur.showFab ? 'checked' : ''} />
-                        <span>显示页面右下角悬浮入口按钮</span>
+                        <span>显示页面右侧悬浮入口按钮（可自由拖拽）</span>
                     </label>
                     <div class="stti-setting-row">
                         <label for="stti-opt-max">内存中最多保留条数：</label>

@@ -175,6 +175,8 @@ export function extractRequestInput(payload) {
         'return_documents',
         'encoding_format',
         'dimensions',
+        'voice',
+        'speed',
         'reverse_proxy',
         'custom_url',
         'custom_prompt_post_processing',

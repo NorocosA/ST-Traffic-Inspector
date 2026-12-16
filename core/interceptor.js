@@ -358,6 +358,8 @@ export function createTrafficStore(initialOptions = {}) {
                 sourceId: 'main',
                 sourceLabel: '识别中',
                 taskLabel: '请求中',
+                categoryId: 'probe',
+                categoryLabel: '探针/其他',
                 badgeClass: 'stti-badge-main',
                 model: '',
                 stream: false,
@@ -497,6 +499,8 @@ export function createTrafficStore(initialOptions = {}) {
             status: r.status,
             httpStatus: r.httpStatus,
             transport: r.transport,
+            categoryId: r.categoryId,
+            category: r.categoryLabel,
             source: r.sourceLabel,
             task: r.taskLabel,
             model: r.model,
@@ -545,7 +549,7 @@ export function createTrafficStore(initialOptions = {}) {
                     ? `输入 ${r.usage.promptTokens ?? '?'} / 输出 ${r.usage.completionTokens}`
                     : `输入 ${r.usage.promptTokens ?? r.usage.totalTokens ?? '?'} Token`)
                 : `输入约 ${r.totalInputChars} 字符 / 输出 ${r.rawReply.length} 字符`;
-            lines.push(`## #${r.id} [${r.sourceLabel} · ${r.taskLabel}] ${r.model || '(未指定模型)'}`);
+            lines.push(`## #${r.id} [${r.categoryLabel || '其他'} · ${r.sourceLabel} · ${r.taskLabel}] ${r.model || '(未指定模型)'}`);
             lines.push(`- 时间：${new Date(r.startedAt).toLocaleTimeString()} | 耗时：${(r.durationMs / 1000).toFixed(2)}s | 状态：${r.status} (${r.httpStatus ?? '-'})`);
             lines.push(`- 通道：${r.transport} | 流式：${r.stream ? '是' : '否'} | 地址：\`${r.url}\``);
             lines.push(`- 规模：${u}`);

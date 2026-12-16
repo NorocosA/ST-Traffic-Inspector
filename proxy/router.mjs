@@ -128,6 +128,8 @@ export function classifyProxyTarget(targetUrl, method = 'GET') {
         /\/responses\/?$/i.test(pathname) ||
         /\/messages\/?$/i.test(pathname) ||
         /\/interactions\/?$/i.test(pathname) ||
+        /\/decisions\/?$/i.test(pathname) ||
+        /\/systemone\/?$/i.test(pathname) ||
         /:(stream)?generateContent$/i.test(pathname)
     ) {
         return { record: true, kind: 'chat' };
@@ -140,6 +142,26 @@ export function classifyProxyTarget(targetUrl, method = 'GET') {
     }
     if (/\/rerank\/?$/i.test(pathname)) {
         return { record: true, kind: 'rerank' };
+    }
+    if (
+        /\/ai\/generate-image\/?$/i.test(pathname) ||
+        /\/ai\/encode-vibe\/?$/i.test(pathname) ||
+        /\/images\/(generations|edits)\/?$/i.test(pathname) ||
+        /\/sdapi\/v1\/(txt2img|img2img)\/?$/i.test(pathname)
+    ) {
+        return { record: true, kind: 'image' };
+    }
+    if (
+        /\/audio\/speech\/?$/i.test(pathname) ||
+        /\/v1\/tts\/?$/i.test(pathname) ||
+        /\/tts\/?$/i.test(pathname) ||
+        /\/tts\/(generate|synthesize|speak)\/?$/i.test(pathname) ||
+        /\/api\/v1\/breezetts2_cloning\/?$/i.test(pathname) ||
+        /\/v1\/t2a_v2\/?$/i.test(pathname) ||
+        /\/v1\/text-to-speech\/[^/]+\/?$/i.test(pathname) ||
+        /\/api\/v3\/tts\/unidirectional\/?$/i.test(pathname)
+    ) {
+        return { record: true, kind: 'audio' };
     }
     // 其余 POST JSON 端点也默认记录，方便排查自定义网关
     return { record: true, kind: 'other' };

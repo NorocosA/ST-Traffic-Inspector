@@ -1,12 +1,12 @@
 # ST-Traffic-Inspector（请求透视镜）
 
-> 专为 SillyTavern、**Luker**、**TauriTavern** 等多端 AI 角色扮演客户端打造的**完整输入 & 原始未美化回复**实时审查工具。提供 **「零配置酒馆前端扩展」** 与 **「方案 B：零依赖本地 HTTP 观测反代网关」** 双模式，自动脱敏密钥并透明展示目标域名，全面适配桌面宽屏、分屏窄窗与手机竖屏。
+> 专为 SillyTavern、**Luker**、**TauriTavern** 等多端 AI 角色扮演客户端打造的**完整输入 & 原始未美化回复**实时审查工具。提供 **「零配置酒馆前端扩展」** 与 **「方案 B：零依赖本地 HTTP 观测反代网关」** 双模式，按 **7 大业务大类 + 动态活跃来源** 双层归集全部流量，自动按凭证类型脱敏密钥并透明展示目标域名，全面适配桌面宽屏、分屏窄窗与手机竖屏。
 
 ## 双模式怎么选？
 
 | 模式 | 适用场景 | 优点 | 边界 |
 | :--- | :--- | :--- | :--- |
-| **模式一：酒馆前端扩展（默认推荐）** | SillyTavern / TauriTavern 日常排错 | GitHub 一键安装、**不改任何 API 地址**、不多开进程、带 **JS 调用栈** 精准区分主对话 / 柏宝书 / 龙血数据库 | 捕获「浏览器 → 酒馆后端」中间层（已自动提示后端二次转换）；直连外部 API 则为最终报文 |
+| **模式一：酒馆前端扩展（默认推荐）** | SillyTavern / TauriTavern 日常排错 | GitHub 一键安装、**不改任何 API 地址**、不多开进程、带 **JS 调用栈** 精准区分主对话与各插件后台调用（含隐藏同源 `iframe`） | 捕获「浏览器 → 酒馆后端」中间层（已自动提示后端二次转换）；外部直连 API 则为最终报文 |
 | **模式二：本地 HTTP 观测反代（方案 B）** | **Luker / TauriTavern / SillyTavern / 手机局域网** 进阶抓包 | **免 TLS 证书**，捕获 **100% 后端格式转换后的最终真实上游报文**，跨客户端通用，支持 JSONL 脱敏落盘不丢记录 | 需本地启动 `node proxy/server.mjs` 并修改客户端 Base URL 指向反代 |
 
 ---
@@ -15,20 +15,41 @@
 
 1. **查看 100% 原始未美化回复（流式 SSE 实时拼接）**
    - 跳过前端正则美化与隐藏标签，原样还原模型输出；
-   - 分栏展示 **思考过程（`reasoning_content` / `thinking` / `thought` / `<think>` / `<think_nya>`）**、**原始正文**、**工具调用（`tool_calls`）** 与 **上游报错原文**。
+   - 分栏展示 **思考过程（`reasoning_content` / `thinking` / `thought` / `<think>` / `<think_nya>` / `<think_fox>` / `<lk_cot>` / `<fix_think>`）**、**原始正文**、**工具调用（`tool_calls`）** 与 **上游报错原文**。
 2. **专治大卡截断，完整保留全部输入**
    - 几十万字大卡完整保留所有 `messages` 与 `tools` 定义，绝不折叠 `[Object]`、绝不截断；
-   - 每条消息带字符数占比进度条、按角色筛选、全文关键词检索、一键展开与单条复制。
-3. **非正文请求全捕获 & 热门生态兼容**
-   - **柏宝书（`ST-BaiBai-Book`）**：自动识别单楼摘要、重摘要压缩、Query 重写、向量嵌入；
-   - **龙血玄黄·数据库（`AlbusKen/shujuku`）**：`loading_order: 1` 链底零冲突，零层接管取消不误报，兼容 `pristineFetch` 及 OpenAI Chat / Responses / Messages / Gemini 四种直连协议与向量/重排；
-   - **酒馆助手（`JS-Slash-Runner`）**：记录预设脚本改写后实际发出的最终报文。
+   - 每条消息带字符数占比进度条、按角色筛选、全文关键词检索、一键展开与单条复制；
+   - 自动折叠超长 Base64 图像与高维向量数组（如 1024 维 Embedding），安全跳过二进制图片 ZIP / 语音 `audio/*` 响应不卡死浏览器。
+3. **7 大业务大类 + 动态活跃来源（`v1.2.0` 全新模块化架构）**
+   - **第一行 · 固定业务大类栏**：`全部` · `主对话` · `记忆/数据库` · `剧情/变量` · `改写/润色` · `生图/语音` · `向量/重排` · `探针/其他` · `仅报错`，支持实时角标计数与左侧 3px 大类色边。
+   - **第二行 · 动态活跃来源栏**：仅在当前会话出现多来源且含非主对话插件时按需显现，不占空位；支持跨大类点击某插件自动防死胡同回切，单插件全链路一键聚焦。
+   - **任务级精准分流**：全能型插件的不同请求自动落入对应大类（例如柏宝书摘要→`记忆/数据库`、嵌入→`向量/重排`；故事神谕校正→`改写/润色`、剧情参谋→`剧情/变量`；小手机语音/生图→`生图/语音`、聊天/日记→`剧情/变量`）。
+   - **三层识别引擎（`core/recognizers/`）**：
+     - **Tier 1（高优核心，15 个）**：深度适配且优先级最高，绝不被后续插件抢流量；
+     - **Tier 2（热门社区，14 个）**：基于公开仓库源码精准适配；
+     - **L2 通用启发式兜底**：未专项适配的社区新插件/静默脚本（如闭源脚本）开箱即可按目录名与提示词语义自动归入 7 大类。
 4. **手机端深度适配 & 按当前页面宽高比动态布局**
    - 实时监听 `visualViewport` 与窗口宽高比，自动在 **桌面宽屏双栏**、**分屏紧凑双栏** 与 **手机竖屏全屏单栏抽屉（列表 ↔ 详情带「← 返回列表」）** 之间平滑切换；
    - 自动适配移动端 `100dvh`、刘海屏/底部安全区（`safe-area-inset-*`），并规避酒馆 `<=1000px` 移动端 `html` 零高度塌缩导致的浮层偏移。
-5. **隐私安全自动脱敏 & 目标域名透明可查**
-   - 强制打码 `Authorization`、`x-api-key`、`x-goog-api-key`、`proxy_password`、`custom_include_headers`、URL `key=` 参数、URL 内嵌账密及常见 `sk-` / `AIza` 密钥；
-   - **透明保留目标请求域名**，方便核查是否存在异常第三方请求；支持一键导出脱敏 **Markdown / JSON** 报告。
+5. **按凭证类型自动脱敏 & 目标域名透明可查**
+   - 不依赖 Key 前缀，按 Header / Query / JSON 字段 / 文本上下文 / 请求级回显统一打码（涵盖 `Authorization`、`x-api-key`、`x-goog-api-key`、`X-Api-Access-Key`、`X-Api-App-Key`、`X-Subscription-Token`、`proxy_password`、`custom_include_headers` 及任意无前缀中转 Key）；
+   - **透明保留目标请求域名**，方便核查异常偷跑与第三方转发；支持一键导出脱敏 **Markdown / JSON** 排查报告。
+
+---
+
+## 7 大业务大类与已适配插件/预设清单（共 29 个 L1 识别器）
+
+| 业务大类 | 核心职责 | Tier 1 高优已适配（15 个） | Tier 2 社区热门已适配（14 个） |
+| :--- | :--- | :--- | :--- |
+| **主对话** | 角色扮演正文生成（含流式/非流式/工具回复） | 酒馆原生主对话（兼容 **双马尾** / **TRANS-AM** / **Meowssiah** / **Ny-Gemini** / **泉此方** 等主流预设，穿透 `SPreset` / `JS-Slash-Runner` 不误归） | — |
+| **记忆 / 数据库** | 长期记忆、摘要压缩、表格、世界书百科、防全知图谱 | **龙血数据库 (`shujuku`)**、**柏宝书 (`ST-BaiBai-Book`)**、**记忆表格 (`st-memory-enhancement`)**、**Horae 时光记忆**（及小白X/构画/Amily2/狐神抚记忆子任务） | **鱼忆 (`fish-memory`)**、**LoreCodex (`st-tree-lore`)**、**千千结 (`ST-MyriadKnots`)**、**哈罗记忆库 (`st-epistemic-graph-rag`)**、**世界引擎·知情边界 (`world-engine`)**、**ST-WikiCore**、**ChronoWeave** |
+| **剧情 / 变量** | 剧情推进、小剧场、导演、小手机、MVU 变量更新 | **小白X (`LittleWhiteBox`)**、**故事神谕 (`story-oracle`)**、**构画 (`ST-SevenDaysCal`)**、**Amily2号助手**、**狐神抚**、**MVU 变量更新 (`MagVarUpdate`)**（及龙血数据库剧情推进） | **柚月手机 (`yuzuki-phone`)**、**iPhonie (`ST-iPhonie`)**、**初月导演 (`random-event-director`)**（及世界引擎暗线推演） |
+| **改写 / 润色** | 段落精修、去 AI 味、审校盲审、前置清洗/去清水化 | **柏宝砚 (`ST-BaiBai-Inkwell`)**、**墨韵校样 (`Auto-Rewrite-Studio`)**、**卢克之光 (`subApi`)**、**故事神谕-校正** | L2 通用润色/杀八股插件自动归类 |
+| **生图 / 语音** | ComfyUI / NovelAI / OpenAI 生图、分镜提示词、TTS 语音合成 | **柏宝绘 (`ST-BaiBai-Image`)**（及小白X生图/TTS） | **月声TTS (`st-moonvoice-tts`)**、**魔女画匣 (`witch-paintbox`)**、**智库 / NAI神插件 (`zhiku-tavern-helper`)**、**SceneWeave**（及千千结/柚月手机/iPhonie 生图与 TTS 子任务） |
+| **向量 / 重排** | Embedding 向量化、Rerank 召回重排 | 自动捕获所有 `/embeddings`、`/rerank`、`/api/vectors/*`（含硅基流动等）并标注归属插件 | 同步覆盖上述插件的向量/重排请求 |
+| **探针 / 其他** | 缓存探针、副 API 连通性测试、未知后台脚本 | **GG缓存-探针**（隐藏 `about:blank` iframe 同步捕获）、各插件连通测试 | 未命中语义的通用后台请求 |
+
+> **覆盖协议与端点**：OpenAI Chat Completions / Responses / Anthropic Messages / Gemini `generateContent` / Decisions & SystemOne (`/decisions`, `/systemone`) / Embeddings / Rerank / ComfyUI `/api/sd/comfy/generate` / NovelAI `/ai/generate-image` & `/ai/encode-vibe` / OpenAI Images & Audio Speech / `/tts` / Breeze TTS 2 `/api/v1/breezetts2_cloning` / MiniMax `/v1/t2a_v2` / ElevenLabs `/v1/text-to-speech/*` / 火山引擎 `/api/v3/tts/unidirectional`。
 
 ---
 
@@ -40,6 +61,8 @@
    https://github.com/NorocosA/ST-Traffic-Inspector
    ```
 3. 刷新页面后，点击右下角可拖拽的 **「透视」悬浮球**（或左下角 **魔杖菜单 → 请求透视镜**）即可使用。
+
+> 扩展使用 `loading_order: -9999` 挂载在 `window.fetch` 最底层，并同步监听同源 `<iframe>`，与 `shujuku`、柏宝箱、故事神谕、柚月手机等自带 `fetch` 包装层的扩展零冲突。
 
 ---
 
@@ -73,8 +96,20 @@
 
 ---
 
-## 本地运行测试
+## 模块结构与本地测试
 
+```text
+core/
+  classify.js          # 端点匹配、调用栈溯源、7 大业务大类归类与调度器
+  recognizers/         # 可插拔 L1 识别器注册中心（memory / plot / rewrite / media / probe）
+  interceptor.js       # 浏览器 fetch + 同源 iframe 旁路抓包与安全导出
+  parser.js            # 多协议流式/非流式输入与回复还原
+  redact.js            # 按凭证类型脱敏与向量/Base64 大图折叠
+ui/panel.js            # 酒馆内响应式双栏/手机单栏两级筛选面板
+proxy/                 # 零依赖独立本地 HTTP 反代网关与配套 Web 面板
+```
+
+运行全量单元测试：
 ```bash
 node --test tests/inspector.test.mjs tests/proxy.test.mjs
 ```

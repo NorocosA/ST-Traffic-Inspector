@@ -24,7 +24,8 @@ const state = {
     addresses: { local: location.origin, lan: [] },
     selectedId: null,
     activeTab: 'reply',
-    filterSource: 'all',
+    filterCategory: 'all',
+    filterSourceLabel: 'all',
     searchQuery: '',
     msgRoleFilter: 'all',
     msgSearchQuery: '',
@@ -147,21 +148,84 @@ function updateDynamicUrls() {
     }
 }
 
-function getFilteredRecords() {
+const catFiltersEl = document.getElementById('cat-filters');
+const sourceBarEl = document.getElementById('source-bar');
+
+function getRecordCategoryId(r) {
+    if (r?.categoryId) return r.categoryId;
+    if (r?.sourceId === 'main') return r.taskLabel === '对话 / 静默生成' ? 'plot' : 'chat';
+    if (r?.sourceId === 'baibai' || r?.sourceId === 'shujuku') return 'memory';
+    if (r?.sourceId === 'xiaobaix') return 'plot';
+    if (r?.sourceId === 'vector') return 'vector';
+    return 'probe';
+}
+
+function getFilteredRecords(opts = {}) {
+    const catFilter = opts.category ?? state.filterCategory;
+    const srcFilter = opts.sourceLabel ?? state.filterSourceLabel;
     const kw = state.searchQuery.trim().toLowerCase();
     return state.records.filter(r => {
-        if (state.filterSource === 'main' && r.sourceId !== 'main') return false;
-        if (state.filterSource === 'baibai' && r.sourceId !== 'baibai') return false;
-        if (state.filterSource === 'shujuku' && r.sourceId !== 'shujuku') return false;
-        if (state.filterSource === 'xiaobaix' && r.sourceId !== 'xiaobaix') return false;
-        if (state.filterSource === 'aux' && !['vector', 'other-ext'].includes(r.sourceId)) return false;
-        if (state.filterSource === 'error' && r.status !== 'error') return false;
+        if (catFilter === 'error') {
+            if (r.status !== 'error') return false;
+        } else if (catFilter !== 'all') {
+            if (getRecordCategoryId(r) !== catFilter) return false;
+        }
+        if (srcFilter !== 'all' && r.sourceLabel !== srcFilter) return false;
         if (kw) {
-            const hay = `${r.model} ${r.url} ${r.clientHint} ${r.sourceLabel} ${r.taskLabel} ${r.errorMessage} ${(r.rawReply || '').slice(0, 600)}`.toLowerCase();
+            const hay = `${r.model} ${r.url} ${r.clientHint} ${r.categoryLabel || ''} ${r.sourceLabel} ${r.taskLabel} ${r.errorMessage} ${(r.rawReply || '').slice(0, 600)}`.toLowerCase();
             if (!hay.includes(kw)) return false;
         }
         return true;
     });
+}
+
+function renderFilterBars() {
+    const catCounts = { all: state.records.length, chat: 0, memory: 0, plot: 0, rewrite: 0, media: 0, vector: 0, probe: 0, error: 0 };
+    const sourceCounts = new Map();
+    for (const r of state.records) {
+        const cid = getRecordCategoryId(r);
+        if (cid in catCounts) catCounts[cid] += 1;
+        if (r.status === 'error') catCounts.error += 1;
+        const sLabel = r.sourceLabel || '未知';
+        if (sLabel !== '识别中') sourceCounts.set(sLabel, (sourceCounts.get(sLabel) || 0) + 1);
+    }
+
+    if (state.filterSourceLabel !== 'all' && !sourceCounts.has(state.filterSourceLabel)) {
+        state.filterSourceLabel = 'all';
+    }
+
+    catFiltersEl?.querySelectorAll('.chip').forEach(el => {
+        const key = el.dataset.filter;
+        const count = catCounts[key] ?? 0;
+        const isActive = key === state.filterCategory;
+        el.classList.toggle('active', isActive);
+        el.classList.toggle('chip-zero', count === 0 && key !== 'all' && !isActive);
+        el.classList.toggle('chip-err-has', key === 'error' && count > 0);
+        const cntEl = el.querySelector('.chip-count');
+        if (cntEl) {
+            cntEl.textContent = count > 0 ? String(count) : '';
+            cntEl.classList.toggle('hidden', count === 0);
+        }
+    });
+
+    const hasNonMain = [...sourceCounts.keys()].some(k => k !== '主对话');
+    if (!sourceBarEl || sourceCounts.size < 2 || !hasNonMain) {
+        sourceBarEl?.classList.add('hidden');
+        return;
+    }
+    sourceBarEl.classList.remove('hidden');
+    const sorted = [...sourceCounts.entries()].sort((a, b) => {
+        if (a[0] === '主对话') return -1;
+        if (b[0] === '主对话') return 1;
+        return b[1] - a[1];
+    });
+    sourceBarEl.innerHTML = [
+        '<span class="source-bar-label">活跃来源：</span>',
+        `<button type="button" class="subchip ${state.filterSourceLabel === 'all' ? 'active' : ''}" data-source-filter="all">全部来源</button>`,
+        ...sorted.map(([label, cnt]) =>
+            `<button type="button" class="subchip ${state.filterSourceLabel === label ? 'active' : ''}" data-source-filter="${escapeHtml(label)}">${escapeHtml(label)}<span class="chip-count">${cnt}</span></button>`,
+        ),
+    ].join('');
 }
 
 function renderList() {
@@ -189,7 +253,7 @@ function renderList() {
                 : `↑${(r.usage.promptTokens ?? r.usage.totalTokens ?? 0).toLocaleString()}`)
             : `入${formatChars(r.totalInputChars)} · 出${formatChars((r.rawReply || '').length)}`;
         return `
-            <div class="item ${active}" data-id="${r.id}">
+            <div class="item ${active}" data-id="${r.id}" data-category="${escapeHtml(getRecordCategoryId(r))}">
                 <div class="item-top">
                     <span class="badge ${escapeHtml(r.badgeClass || 'stti-badge-main')}">${escapeHtml(r.taskLabel || '请求')}</span>
                     <span class="time">${formatTime(r.startedAt)}</span>
@@ -245,7 +309,7 @@ function renderReplyTab(r) {
     return blocks.join('');
 }
 
-function renderInputTab(r) {
+function renderInputMsgCards(r) {
     const msgs = r.messages || [];
     const kw = state.msgSearchQuery.trim().toLowerCase();
     const totalChars = msgs.reduce((s, m) => s + (m.chars || 0), 0) || 1;
@@ -257,10 +321,6 @@ function renderInputTab(r) {
         }
         return true;
     });
-
-    const paramsStr = Object.entries(r.requestParams || {})
-        .map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`)
-        .join(' | ');
 
     const cards = filtered.map(m => {
         const key = `${r.id}:${m.index}`;
@@ -288,6 +348,26 @@ function renderInputTab(r) {
         `;
     }).join('');
 
+    return cards || '<div class="empty">无匹配消息（若为非标准 JSON 请求体，请切到「原始响应包」查看完整请求体）</div>';
+}
+
+function updateInputMsgListOnly() {
+    const wrap = detailEl.querySelector('#msg-list');
+    if (!wrap) {
+        renderDetail();
+        return;
+    }
+    const r = getFilteredRecords().find(x => x.id === state.selectedId);
+    if (!r) return;
+    wrap.innerHTML = renderInputMsgCards(r);
+}
+
+function renderInputTab(r) {
+    const msgs = r.messages || [];
+    const paramsStr = Object.entries(r.requestParams || {})
+        .map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`)
+        .join(' | ');
+
     const toolsBlock = r.tools?.length ? `
         <details class="card">
             <summary class="card-head"><strong>最终发给上游的工具定义 (tools · ${r.tools.length} 个)</strong><button class="btn-mini" data-copy-field="tools">复制</button></summary>
@@ -313,7 +393,7 @@ function renderInputTab(r) {
         </div>
         ${paramsStr ? `<div class="params-line">${escapeHtml(paramsStr)}</div>` : ''}
         ${toolsBlock}
-        ${cards || '<div class="empty">无匹配消息（若为非标准 JSON 请求体，请切到「原始响应包」查看完整请求体）</div>'}
+        <div class="msg-list" id="msg-list" style="display:flex;flex-direction:column;gap:10px;">${renderInputMsgCards(r)}</div>
     `;
 }
 
@@ -335,6 +415,7 @@ function renderDiagTab(r) {
         <div class="card">
             <div class="card-head"><strong>本地反代抓包诊断（100% 最终上游真实报文）</strong></div>
             <div class="kv">
+                <div><span>业务大类：</span><strong>${escapeHtml(r.categoryLabel || '探针/其他')}</strong></div>
                 <div><span>来源归类：</span><strong>${escapeHtml(r.sourceLabel)} / ${escapeHtml(r.taskLabel)}</strong></div>
                 <div><span>客户端识别：</span><strong>${escapeHtml(r.clientHint || '未知')}</strong></div>
                 <div><span>路由方式：</span><strong>${r.routeMode === 'dynamic' ? '动态前缀 (/proxy/...)' : '默认上游转发'}</strong></div>
@@ -402,6 +483,7 @@ function renderDetail() {
 function renderAll() {
     toggleCaptureBtn.textContent = state.config.enabled ? '暂停录制' : '恢复录制';
     toggleCaptureBtn.classList.toggle('btn-warn', !state.config.enabled);
+    renderFilterBars();
     renderList();
     if (document.activeElement?.id !== 'msg-search') {
         renderDetail();
@@ -440,6 +522,7 @@ async function init() {
     es.addEventListener('clear', () => {
         state.records = [];
         state.selectedId = null;
+        state.filterSourceLabel = 'all';
         state.mobileView = 'list';
         appEl.dataset.mobileView = 'list';
         renderAll();
@@ -532,8 +615,23 @@ appEl.addEventListener('click', (e) => {
     }
 
     if (btn.dataset.filter) {
-        state.filterSource = btn.dataset.filter;
-        document.querySelectorAll('.chip').forEach(c => c.classList.toggle('active', c.dataset.filter === state.filterSource));
+        state.filterCategory = btn.dataset.filter;
+        if (state.filterSourceLabel !== 'all' && getFilteredRecords({ category: state.filterCategory, sourceLabel: state.filterSourceLabel }).length === 0) {
+            state.filterSourceLabel = 'all';
+        }
+        renderFilterBars();
+        renderList();
+        renderDetail();
+        return;
+    }
+
+    if (btn.dataset.sourceFilter !== undefined) {
+        state.filterSourceLabel = btn.dataset.sourceFilter;
+        if (state.filterSourceLabel !== 'all' && state.filterCategory !== 'all' && state.filterCategory !== 'error' &&
+            getFilteredRecords({ category: state.filterCategory, sourceLabel: state.filterSourceLabel }).length === 0) {
+            state.filterCategory = 'all';
+        }
+        renderFilterBars();
         renderList();
         renderDetail();
         return;
@@ -596,19 +694,14 @@ appEl.addEventListener('click', (e) => {
 detailEl.addEventListener('change', (e) => {
     if (e.target.id === 'role-filter') {
         state.msgRoleFilter = e.target.value;
-        renderDetail();
+        updateInputMsgListOnly();
     }
 });
 
 detailEl.addEventListener('input', (e) => {
     if (e.target.id === 'msg-search') {
         state.msgSearchQuery = e.target.value;
-        renderDetail();
-        const el = detailEl.querySelector('#msg-search');
-        if (el) {
-            el.focus();
-            el.setSelectionRange(el.value.length, el.value.length);
-        }
+        updateInputMsgListOnly();
     }
 });
 
