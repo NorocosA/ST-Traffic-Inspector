@@ -283,6 +283,9 @@ export function normalizeUsage(raw) {
         raw.prompt_tokens_details?.cached_tokens ??
         raw.cache_read_input_tokens ??
         raw.cachedContentTokenCount;
+    const cacheCreationTokens =
+        raw.cache_creation_input_tokens ??
+        raw.prompt_tokens_details?.cache_creation_tokens;
 
     if (
         promptTokens === undefined &&
@@ -298,6 +301,7 @@ export function normalizeUsage(raw) {
     if (Number.isFinite(totalTokens)) out.totalTokens = totalTokens;
     if (Number.isFinite(reasoningTokens)) out.reasoningTokens = reasoningTokens;
     if (Number.isFinite(cachedTokens)) out.cachedTokens = cachedTokens;
+    if (Number.isFinite(cacheCreationTokens)) out.cacheCreationTokens = cacheCreationTokens;
     return Object.keys(out).length ? out : null;
 }
 

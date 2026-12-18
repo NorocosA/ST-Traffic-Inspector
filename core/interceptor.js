@@ -13,6 +13,7 @@
  */
 
 import { classifyRequest, matchAiEndpoint } from './classify.js';
+import { formatTimingBadge, hasVisibleMainOutput } from './analytics.js';
 import { createSseAccumulator, detectServerTransformHints, extractRequestInput, parseJsonResponse, splitInlineThinkBlocks } from './parser.js';
 import { extractRequestSecrets, redactText, redactUrl, sanitizeHeaders, sanitizePayload } from './redact.js';
 
@@ -115,6 +116,9 @@ export function createTrafficStore(initialOptions = {}) {
         const isSse = /text\/event-stream/i.test(contentType) || (rec.stream && clonedResp.ok && !/application\/json/i.test(contentType));
         let sseAcc = null;
         let sseRawSample = '';
+        let firstByteMs = null;
+        let ttftMs = null;
+        let firstContentMs = null;
 
         try {
             if (isSse && clonedResp.body && typeof clonedResp.body.getReader === 'function') {
@@ -127,12 +131,22 @@ export function createTrafficStore(initialOptions = {}) {
                 for (; ;) {
                     const { done, value } = await reader.read();
                     if (done) break;
+                    const chunkAt = Date.now();
+                    if (firstByteMs === null && value && value.byteLength > 0) {
+                        firstByteMs = Math.max(0, chunkAt - rec.startedAt);
+                    }
                     const textChunk = decoder.decode(value, { stream: true });
                     sseAcc.pushText(textChunk);
                     if (sseRawSample.length < MAX_RAW_SSE_CHARS) {
                         sseRawSample += textChunk.slice(0, MAX_RAW_SSE_CHARS - sseRawSample.length);
                     }
                     const snapNow = sseAcc.peek();
+                    if (ttftMs === null && (snapNow.rawText.length > 0 || snapNow.reasoning.length > 0 || snapNow.toolCalls.length > 0)) {
+                        ttftMs = Math.max(0, chunkAt - rec.startedAt);
+                    }
+                    if (firstContentMs === null && hasVisibleMainOutput(snapNow)) {
+                        firstContentMs = Math.max(0, chunkAt - rec.startedAt);
+                    }
                     if (snapNow.sawDone) {
                         reader.cancel().catch(() => {});
                         break;
@@ -142,6 +156,9 @@ export function createTrafficStore(initialOptions = {}) {
                         lastNotify = now;
                         updateRecord(rec, {
                             durationMs: now - rec.startedAt,
+                            firstByteMs,
+                            ttftMs,
+                            firstContentMs,
                             rawReply: redactText(snapNow.rawText, requestSecrets),
                             reasoning: redactText(snapNow.reasoning, requestSecrets),
                             toolCalls: sanitizePayload(snapNow.toolCalls, { secrets: requestSecrets }),
@@ -155,6 +172,12 @@ export function createTrafficStore(initialOptions = {}) {
                 const final = sseAcc.finish();
                 const split = splitInlineThinkBlocks(final.rawText, final.reasoning);
                 const finishedAt = Date.now();
+                if (ttftMs === null && (final.rawText.length > 0 || final.reasoning.length > 0 || final.toolCalls.length > 0)) {
+                    ttftMs = Math.max(0, finishedAt - rec.startedAt);
+                }
+                if (firstContentMs === null && hasVisibleMainOutput(final)) {
+                    firstContentMs = Math.max(0, finishedAt - rec.startedAt);
+                }
 
                 updateRecord(rec, {
                     status: clonedResp.ok && !final.errorMessage ? 'success' : 'error',
@@ -162,6 +185,9 @@ export function createTrafficStore(initialOptions = {}) {
                     httpStatusText: clonedResp.statusText || '',
                     finishedAt,
                     durationMs: finishedAt - rec.startedAt,
+                    firstByteMs,
+                    ttftMs,
+                    firstContentMs,
                     responseContentType: contentType,
                     rawReply: redactText(final.rawText, requestSecrets),
                     cleanReply: redactText(split.contentWithoutThink, requestSecrets),
@@ -267,6 +293,9 @@ export function createTrafficStore(initialOptions = {}) {
                     completedBeforeAbort = true;
                 }
                 Object.assign(partialPatch, {
+                    firstByteMs,
+                    ttftMs,
+                    firstContentMs,
                     rawReply: redactText(partial.rawText, requestSecrets),
                     cleanReply: redactText(split.contentWithoutThink, requestSecrets),
                     reasoning: redactText(split.reasoning, requestSecrets),
@@ -382,6 +411,9 @@ export function createTrafficStore(initialOptions = {}) {
                 rawResponsePreview: '',
                 responseContentType: '',
                 sseChunkCount: 0,
+                firstByteMs: null,
+                ttftMs: null,
+                firstContentMs: null,
                 callerStack: stack,
             };
 
@@ -496,6 +528,9 @@ export function createTrafficStore(initialOptions = {}) {
             id: r.id,
             time: new Date(r.startedAt).toISOString(),
             durationMs: r.durationMs,
+            firstByteMs: r.firstByteMs ?? undefined,
+            ttftMs: r.ttftMs ?? undefined,
+            firstContentMs: r.firstContentMs ?? undefined,
             status: r.status,
             httpStatus: r.httpStatus,
             transport: r.transport,
@@ -549,8 +584,9 @@ export function createTrafficStore(initialOptions = {}) {
                     ? `输入 ${r.usage.promptTokens ?? '?'} / 输出 ${r.usage.completionTokens}`
                     : `输入 ${r.usage.promptTokens ?? r.usage.totalTokens ?? '?'} Token`)
                 : `输入约 ${r.totalInputChars} 字符 / 输出 ${r.rawReply.length} 字符`;
+            const timingExtra = formatTimingBadge(r);
             lines.push(`## #${r.id} [${r.categoryLabel || '其他'} · ${r.sourceLabel} · ${r.taskLabel}] ${r.model || '(未指定模型)'}`);
-            lines.push(`- 时间：${new Date(r.startedAt).toLocaleTimeString()} | 耗时：${(r.durationMs / 1000).toFixed(2)}s | 状态：${r.status} (${r.httpStatus ?? '-'})`);
+            lines.push(`- 时间：${new Date(r.startedAt).toLocaleTimeString()} | 耗时：${(r.durationMs / 1000).toFixed(2)}s${timingExtra ? ` (${timingExtra})` : ''} | 状态：${r.status} (${r.httpStatus ?? '-'})`);
             lines.push(`- 通道：${r.transport} | 流式：${r.stream ? '是' : '否'} | 地址：\`${r.url}\``);
             lines.push(`- 规模：${u}`);
             if (r.serverTransformHints?.length) {

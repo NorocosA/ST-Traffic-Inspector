@@ -34,6 +34,11 @@
 5. **按凭证类型自动脱敏 & 目标域名透明可查**
    - 不依赖 Key 前缀，按 Header / Query / JSON 字段 / 文本上下文 / 请求级回显统一打码（涵盖 `Authorization`、`x-api-key`、`x-goog-api-key`、`X-Api-Access-Key`、`X-Api-App-Key`、`X-Subscription-Token`、`proxy_password`、`custom_include_headers` 及任意无前缀中转 Key）；
    - **透明保留目标请求域名**，方便核查异常偷跑与第三方转发；支持一键导出脱敏 **Markdown / JSON** 排查报告。
+6. **缓存前缀 Diff、流式耗时与会话开销透视（`v1.3.0` 扩展端 + 反代端同步）**
+   - **缓存对比（Prompt Cache Diff）**：详情页新增「缓存对比」标签，自动挑选同来源上一条请求作为基准（支持下拉切换任意记录），直接计算 **有效前缀一致度**、高亮 **首次破坏前缀缓存的消息序号与字符偏移**、识别 `tools` 工具定义变动与模型切换，并提供行级红绿 Diff 展开。
+   - **流式时间轴 & 缓存命中率**：实时采集 **首包延迟**、**首字延迟（TTFT）**、**思考阶段耗时 / 首正文延迟**、**吐字速度（tok/s 或 字/s）** 及服务端返回的 **缓存命中率 / 缓存写入 Token**。
+   - **可折叠「📊 统计」开销汇总条**：按需展开查看当前会话累计调用次数、成败统计、总输入/输出字数、总 Token 与平均缓存命中率，支持点击各插件来源胶囊一键聚焦。
+   - **一键「复制求助卡」（防剧透脱敏）**：生成 10 余行精简 Markdown 诊断卡片（含模型、耗时、TTFT、缓存对比结论、报错原文，**不含任何聊天正文与角色卡隐私**），可直接贴进 Discord 帖子求助。
 
 ---
 
@@ -100,6 +105,7 @@
 
 ```text
 core/
+  analytics.js         # v1.3.0 Prompt Cache 前缀 Diff、行级对比、TTFT/速度、会话统计与求助卡
   classify.js          # 端点匹配、调用栈溯源、7 大业务大类归类与调度器
   recognizers/         # 可插拔 L1 识别器注册中心（memory / plot / rewrite / media / probe）
   interceptor.js       # 浏览器 fetch + 同源 iframe 旁路抓包与安全导出
@@ -111,5 +117,5 @@ proxy/                 # 零依赖独立本地 HTTP 反代网关与配套 Web �
 
 运行全量单元测试：
 ```bash
-node --test tests/inspector.test.mjs tests/proxy.test.mjs
+node --test tests/inspector.test.mjs tests/proxy.test.mjs tests/analytics.test.mjs
 ```

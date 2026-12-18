@@ -1,7 +1,20 @@
 /**
  * ST-Traffic-Inspector 方案 B 独立 Web 审查面板逻辑
- * 支持 SSE 实时推送、按页面宽高比动态切换布局、手机竖屏单栏返回、接入地址生成器。
+ * 支持 SSE 实时推送、按页面宽高比动态切换布局、手机竖屏单栏返回、接入地址生成器、v1.3.0 缓存对比与流式耗时分析。
  */
+
+import {
+    buildDiagnosticCardMarkdown,
+    compareRequestInputs,
+    computeLineDiff,
+    computeTimingMetrics,
+    findDefaultCompareTarget,
+    formatCharsShort,
+    formatDurationShort,
+    formatTimingBadge,
+    getToolCallsCharCount,
+    summarizeSessionRecords,
+} from '/inspector/core/analytics.js';
 
 const appEl = document.getElementById('app');
 const listEl = document.getElementById('record-list');
@@ -31,6 +44,10 @@ const state = {
     msgSearchQuery: '',
     expandedMsgKeys: new Set(),
     expandAllMsgs: false,
+    showStatsBar: false,
+    compareBaseByRec: new Map(),
+    diffOnlyChanged: true,
+    expandedDiffKeys: new Set(),
     layoutMode: 'wide',
     mobileView: 'list',
     token: new URLSearchParams(location.search).get('token') || '',
@@ -150,6 +167,8 @@ function updateDynamicUrls() {
 
 const catFiltersEl = document.getElementById('cat-filters');
 const sourceBarEl = document.getElementById('source-bar');
+const statsBarEl = document.getElementById('stats-bar');
+const toggleStatsBtn = document.getElementById('btn-toggle-stats');
 
 function getRecordCategoryId(r) {
     if (r?.categoryId) return r.categoryId;
@@ -228,6 +247,41 @@ function renderFilterBars() {
     ].join('');
 }
 
+function renderStatsBar() {
+    if (!statsBarEl) return;
+    toggleStatsBtn?.classList.toggle('btn-active', state.showStatsBar);
+    if (!state.showStatsBar) {
+        statsBarEl.classList.add('hidden');
+        return;
+    }
+    statsBarEl.classList.remove('hidden');
+    const summary = summarizeSessionRecords(state.records);
+    if (summary.totalCalls === 0) {
+        statsBarEl.innerHTML = '<div style="color:#94a3b8;">当前暂无捕获记录，发送消息后将按来源实时汇总调用次数与字数开销。</div>';
+        return;
+    }
+    const tokenPart = summary.usageCount > 0
+        ? `<span>Token <strong>↑${summary.totalPromptTokens.toLocaleString()} / ↓${summary.totalCompletionTokens.toLocaleString()}</strong>${summary.avgCacheHitPct !== null ? ` · <em class="cache-ok">缓存命中 ${summary.avgCacheHitPct}%</em>` : ''}</span>`
+        : '';
+    const pills = summary.bySource.slice(0, 8).map(s => `
+        <button type="button" class="stat-pill ${state.filterSourceLabel === s.sourceLabel ? 'active' : ''}" data-source-filter="${escapeHtml(s.sourceLabel)}">
+            <strong>${escapeHtml(s.sourceLabel)}</strong>
+            <span>${s.count}次</span>
+            <span>入${formatCharsShort(s.inputChars)}</span>
+            ${s.errorCount > 0 ? `<span class="stat-err">${s.errorCount}错</span>` : ''}
+        </button>
+    `).join('');
+    statsBarEl.innerHTML = `
+        <div class="stats-overview">
+            <span>共 <strong>${summary.totalCalls}</strong> 次调用（成功 ${summary.successCount}${summary.errorCount ? ` · <em class="stat-err">失败 ${summary.errorCount}</em>` : ''}${summary.abortedCount ? ` · 中止 ${summary.abortedCount}` : ''}）</span>
+            <span>累计 <strong>入 ${formatCharsShort(summary.totalInputChars)} / 出 ${formatCharsShort(summary.totalOutputChars)}</strong></span>
+            ${tokenPart}
+            <span>总耗时 <strong>${formatDurationShort(summary.totalDurationMs)}</strong></span>
+        </div>
+        <div class="stats-pills">${pills}</div>
+    `;
+}
+
 function renderList() {
     const items = getFilteredRecords();
     if (state.selectedId === null && items.length > 0) state.selectedId = items[0].id;
@@ -247,11 +301,15 @@ function renderList() {
                 : r.status === 'aborted'
                     ? '<span class="status st-abort">已中止</span>'
                     : `<span class="status st-err">失败 ${r.httpStatus || ''}</span>`;
+        const tm = computeTimingMetrics(r);
+        const outChars = (r.rawReply || '').length + getToolCallsCharCount(r.toolCalls);
         const usageStr = r.usage
             ? (r.usage.completionTokens !== undefined
                 ? `↑${(r.usage.promptTokens ?? 0).toLocaleString()} ↓${r.usage.completionTokens.toLocaleString()}`
                 : `↑${(r.usage.promptTokens ?? r.usage.totalTokens ?? 0).toLocaleString()}`)
-            : `入${formatChars(r.totalInputChars)} · 出${formatChars((r.rawReply || '').length)}`;
+            : `入${formatChars(r.totalInputChars)} · 出${formatChars(outChars)}`;
+        const ttftBadge = tm.ttftMs !== null ? `<span class="mini-metric">首${formatDurationShort(tm.ttftMs)}</span>` : '';
+        const cacheBadge = tm.cacheHitPct !== null ? `<span class="mini-cache">缓${tm.cacheHitPct}%</span>` : '';
         return `
             <div class="item ${active}" data-id="${r.id}" data-category="${escapeHtml(getRecordCategoryId(r))}">
                 <div class="item-top">
@@ -263,6 +321,8 @@ function renderList() {
                     <span>${r.stream ? '流式' : '非流'}</span>
                     <span>${usageStr}</span>
                     <span>${formatDuration(r.durationMs)}</span>
+                    ${ttftBadge}
+                    ${cacheBadge}
                     ${st}
                 </div>
             </div>
@@ -410,7 +470,134 @@ function renderRawTab(r) {
     `;
 }
 
+function resolveCompareBase(r) {
+    const chosenId = state.compareBaseByRec.get(r.id);
+    if (chosenId !== undefined) {
+        const hit = state.records.find(x => x.id === chosenId && x.id !== r.id);
+        if (hit) return hit;
+    }
+    return findDefaultCompareTarget(state.records, r);
+}
+
+function renderDiffTab(r) {
+    const candidates = state.records.filter(x => x.id !== r.id && Array.isArray(x.messages) && x.messages.length > 0);
+    if (candidates.length === 0) {
+        return '<div class="empty">至少捕获 2 条带消息输入的请求后，这里会自动对比前后两次最终上游输入并标出 Prompt Cache 失效断点。</div>';
+    }
+    const baseRec = resolveCompareBase(r) || candidates[0];
+    const cmp = compareRequestInputs(baseRec, r);
+    if (!cmp) return '<div class="empty">无法生成对比结果</div>';
+
+    const optHtml = candidates.map(c => {
+        const sel = c.id === baseRec.id ? 'selected' : '';
+        return `<option value="${c.id}" ${sel}>${escapeHtml(`#${c.id} [${c.sourceLabel || '请求'}] ${c.model || '(无模型)'} · ${formatTime(c.startedAt)} (${c.messages.length}条)`)}</option>`;
+    }).join('');
+    const deltaSign = cmp.totalCharDelta >= 0 ? '+' : '';
+    const tokDeltaHtml = cmp.promptTokenDelta !== null
+        ? `<span class="meta-pill">Prompt Token ${cmp.promptTokenDelta >= 0 ? '+' : ''}${cmp.promptTokenDelta.toLocaleString()}</span>`
+        : '';
+    const firstBreakHtml = cmp.firstDiff && cmp.firstDiff.kind !== 'added' ? `
+        <div class="diff-break-box">
+            <div class="diff-break-line diff-del"><span>基准 #${baseRec.id}</span><code>${escapeHtml(cmp.firstDiff.baseSnippet)}</code></div>
+            <div class="diff-break-line diff-add"><span>当前 #${r.id}</span><code>${escapeHtml(cmp.firstDiff.currSnippet)}</code></div>
+        </div>
+    ` : '';
+    const toolsCardHtml = cmp.toolsChanged ? `
+        <div class="card card-error">
+            <div class="card-head"><strong>🔥 tools 工具定义变动</strong><span>${cmp.toolsChanged.prevCount} → ${cmp.toolsChanged.currCount} 个 (${cmp.toolsChanged.charDelta >= 0 ? '+' : ''}${formatCharsShort(cmp.toolsChanged.charDelta)})</span></div>
+            <div class="kv"><div>工具定义变动会令整段 Prompt Cache 从头重建。</div></div>
+        </div>
+    ` : '';
+    const shownRows = state.diffOnlyChanged ? cmp.rows.filter(row => row.status !== 'same') : cmp.rows;
+    const rowsHtml = shownRows.length === 0
+        ? '<div class="empty">当前筛选下无变动消息（两次最终上游输入完全一致）。</div>'
+        : shownRows.map(row => {
+            const diffKey = `${baseRec.id}->${r.id}:${row.index}`;
+            const autoOpen = Boolean(row.isFirstBreak && row.status === 'modified');
+            const isOpenDiff = autoOpen ? !state.expandedDiffKeys.has(`closed:${diffKey}`) : state.expandedDiffKeys.has(diffKey);
+            const badgeHtml = row.status === 'same'
+                ? (row.inPrefix ? '<span class="diff-tag diff-tag-ok">✓ 缓存前缀</span>' : '<span class="diff-tag">一致</span>')
+                : row.status === 'modified'
+                    ? `<span class="diff-tag ${row.isFirstBreak ? 'diff-tag-break' : 'diff-tag-warn'}">${row.isFirstBreak ? '🔥 首次缓存断点' : '已改动'}</span>`
+                    : row.status === 'added'
+                        ? '<span class="diff-tag diff-tag-add">+ 新增消息</span>'
+                        : '<span class="diff-tag diff-tag-del">- 已移除</span>';
+            const charStr = row.status === 'same'
+                ? formatCharsShort(row.currChars)
+                : `${formatCharsShort(row.baseChars)} → ${formatCharsShort(row.currChars)} (${row.charDelta >= 0 ? '+' : ''}${formatCharsShort(row.charDelta)})`;
+            let bodyHtml = '';
+            if (isOpenDiff) {
+                if (row.status === 'modified') {
+                    const ld = computeLineDiff(row.baseMsg?.content || '', row.currMsg?.content || '');
+                    bodyHtml = `<div class="line-diff">${ld.hunks.map(h => h.type === 'skip'
+                        ? `<div class="dl dl-skip">${escapeHtml(h.text)}</div>`
+                        : `<div class="dl dl-${h.type}"><span class="dl-sign">${h.type === 'add' ? '+' : h.type === 'del' ? '-' : ' '}</span><span>${escapeHtml(h.text)}</span></div>`).join('')}</div>`;
+                } else if (row.status === 'added') {
+                    const t = row.currMsg?.content || '';
+                    bodyHtml = `<pre class="pre diff-add-pre">${escapeHtml(t.slice(0, 2400))}${t.length > 2400 ? '…' : ''}</pre>`;
+                } else if (row.status === 'removed') {
+                    const t = row.baseMsg?.content || '';
+                    bodyHtml = `<pre class="pre diff-del-pre">${escapeHtml(t.slice(0, 2400))}${t.length > 2400 ? '…' : ''}</pre>`;
+                } else {
+                    const t = row.currMsg?.content || '';
+                    bodyHtml = `<pre class="pre">${escapeHtml(t.slice(0, 400))}${t.length > 400 ? '…' : ''}</pre>`;
+                }
+            }
+            return `
+                <div class="msg-card diff-card-${row.status}${row.isFirstBreak ? ' diff-card-break' : ''}">
+                    <div class="msg-head">
+                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                            ${badgeHtml}
+                            <span class="role role-${escapeHtml(row.role || 'user')}">${escapeHtml(row.role || 'unknown')}</span>
+                            <span style="font-size:11px;color:#94a3b8;">#${row.index}${row.name ? ` · ${escapeHtml(row.name)}` : ''}</span>
+                            <span style="font-size:11px;color:#94a3b8;">${escapeHtml(charStr)}</span>
+                        </div>
+                        <button type="button" class="btn-mini" data-toggle-diff="${escapeHtml(diffKey)}" data-auto-open="${autoOpen ? '1' : '0'}">${isOpenDiff ? '收起对比' : '展开行级差异'}</button>
+                    </div>
+                    ${bodyHtml}
+                </div>
+            `;
+        }).join('');
+
+    return `
+        <div class="diff-toolbar">
+            <label class="diff-picker"><span>对比基准：</span><select class="select" id="diff-base-select">${optHtml}</select></label>
+            <button type="button" class="btn-mini ${state.diffOnlyChanged ? 'btn-active' : ''}" data-action="toggle-diff-only">${state.diffOnlyChanged ? `仅看变动 (${cmp.modifiedCount + cmp.addedCount + cmp.removedCount})` : `显示全部 (${cmp.rows.length})`}</button>
+        </div>
+        <div class="diff-verdict diff-verdict-${cmp.verdict.level}">
+            <div class="diff-verdict-top">
+                <strong>${escapeHtml(cmp.verdict.title)}</strong>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                    <span class="meta-pill">有效前缀一致度 ${cmp.effectiveCacheRatio}%</span>
+                    <span class="meta-pill">输入变化 ${deltaSign}${formatCharsShort(cmp.totalCharDelta)}</span>
+                    ${tokDeltaHtml}
+                </div>
+            </div>
+            <div style="font-size:12px;color:#cbd5e1;line-height:1.5;">${escapeHtml(cmp.verdict.detail)}</div>
+            <div class="diff-meter"><div class="diff-meter-fill diff-meter-${cmp.verdict.level}" style="width:${Math.max(2, Math.min(100, cmp.effectiveCacheRatio))}%"></div></div>
+            ${firstBreakHtml}
+        </div>
+        ${toolsCardHtml}
+        <div style="display:flex;flex-direction:column;gap:8px;">${rowsHtml}</div>
+    `;
+}
+
 function renderDiagTab(r) {
+    const tm = computeTimingMetrics(r);
+    const timingRow = [
+        `总耗时 ${formatDurationShort(tm.durationMs)}`,
+        tm.firstByteMs !== null ? `首包 ${formatDurationShort(tm.firstByteMs)}` : '',
+        tm.ttftMs !== null ? `首字 TTFT ${formatDurationShort(tm.ttftMs)}` : '',
+        tm.thinkingMs !== null ? `思考阶段 ${formatDurationShort(tm.thinkingMs)}` : '',
+        tm.firstContentMs !== null && tm.thinkingMs !== null ? `首正文 ${formatDurationShort(tm.firstContentMs)}` : '',
+        tm.tokensPerSec !== null ? `速度 ${tm.tokensPerSec} tok/s` : (tm.charsPerSec !== null ? `速度 ~${tm.charsPerSec} 字/s` : ''),
+    ].filter(Boolean).join(' · ');
+    const cacheRow = tm.cachedTokens !== null || tm.cacheCreationTokens !== null
+        ? [
+            tm.cachedTokens !== null ? `缓存命中 ${tm.cachedTokens.toLocaleString()} tok${tm.cacheHitPct !== null ? ` (${tm.cacheHitPct}%)` : ''}` : '',
+            tm.cacheCreationTokens !== null ? `缓存写入 ${tm.cacheCreationTokens.toLocaleString()} tok` : '',
+        ].filter(Boolean).join(' · ')
+        : '';
     return `
         <div class="card">
             <div class="card-head"><strong>本地反代抓包诊断（100% 最终上游真实报文）</strong></div>
@@ -421,6 +608,8 @@ function renderDiagTab(r) {
                 <div><span>路由方式：</span><strong>${r.routeMode === 'dynamic' ? '动态前缀 (/proxy/...)' : '默认上游转发'}</strong></div>
                 <div><span>真实目标上游：</span><code>${escapeHtml(r.url)}</code></div>
                 <div><span>HTTP 状态：</span><strong>${r.httpStatus ?? '-'} ${escapeHtml(r.httpStatusText)}</strong></div>
+                <div><span>流式时间轴：</span><strong>${escapeHtml(timingRow)}</strong></div>
+                ${cacheRow ? `<div><span>缓存统计：</span><strong class="cache-ok">${escapeHtml(cacheRow)}</strong></div>` : ''}
                 <div><span>Token 统计：</span><strong>${r.usage ? escapeHtml(JSON.stringify(r.usage)) : '上游未返回 usage 字段'}</strong></div>
             </div>
         </div>
@@ -443,6 +632,11 @@ function renderDetail() {
         return;
     }
 
+    const tm = computeTimingMetrics(r);
+    const timingBadge = formatTimingBadge(r);
+    const cachePill = tm.cacheHitPct !== null
+        ? `<span class="meta-pill meta-pill-cache">缓存命中 ${tm.cacheHitPct}%</span>`
+        : (tm.cacheCreationTokens !== null ? `<span class="meta-pill meta-pill-cache">缓存写入 ${tm.cacheCreationTokens.toLocaleString()}</span>` : '');
     const usageBadge = r.usage
         ? (r.usage.completionTokens !== undefined
             ? `Token: ↑${(r.usage.promptTokens ?? '?').toLocaleString()} / ↓${r.usage.completionTokens.toLocaleString()}`
@@ -452,6 +646,7 @@ function renderDetail() {
     let bodyHtml = '';
     if (state.activeTab === 'reply') bodyHtml = renderReplyTab(r);
     else if (state.activeTab === 'input') bodyHtml = renderInputTab(r);
+    else if (state.activeTab === 'diff') bodyHtml = renderDiffTab(r);
     else if (state.activeTab === 'raw') bodyHtml = renderRawTab(r);
     else bodyHtml = renderDiagTab(r);
 
@@ -463,9 +658,12 @@ function renderDetail() {
                 <strong>#${r.id} ${escapeHtml(r.model || '(未指定模型)')}</strong>
                 <span class="meta-pill">${r.stream ? '流式 SSE' : '非流式'}</span>
                 <span class="meta-pill">${formatDuration(r.durationMs)}</span>
+                ${timingBadge ? `<span class="meta-pill meta-pill-timing">${escapeHtml(timingBadge)}</span>` : ''}
+                ${cachePill}
                 <span class="meta-pill">${escapeHtml(usageBadge)}</span>
             </div>
-            <div style="display:flex;gap:6px;">
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button type="button" class="btn-mini btn-help" data-action="copy-help-card" title="复制不含聊天正文、已自动脱敏的精简 Markdown 诊断卡片">复制求助卡</button>
                 <a class="btn-mini" style="text-decoration:none;" href="${authQuery(`/inspector/api/export?format=md&id=${r.id}`)}">导出 MD</a>
                 <a class="btn-mini" style="text-decoration:none;" href="${authQuery(`/inspector/api/export?format=json&id=${r.id}`)}">导出 JSON</a>
             </div>
@@ -473,6 +671,7 @@ function renderDetail() {
         <div class="tabs">
             <button type="button" class="tab ${state.activeTab === 'reply' ? 'active' : ''}" data-tab="reply">原始回复</button>
             <button type="button" class="tab ${state.activeTab === 'input' ? 'active' : ''}" data-tab="input">完整输入 (${(r.messages || []).length})</button>
+            <button type="button" class="tab ${state.activeTab === 'diff' ? 'active' : ''}" data-tab="diff">缓存对比</button>
             <button type="button" class="tab ${state.activeTab === 'raw' ? 'active' : ''}" data-tab="raw">原始响应包</button>
             <button type="button" class="tab ${state.activeTab === 'diag' ? 'active' : ''}" data-tab="diag">网络与诊断</button>
         </div>
@@ -484,6 +683,7 @@ function renderAll() {
     toggleCaptureBtn.textContent = state.config.enabled ? '暂停录制' : '恢复录制';
     toggleCaptureBtn.classList.toggle('btn-warn', !state.config.enabled);
     renderFilterBars();
+    renderStatsBar();
     renderList();
     if (document.activeElement?.id !== 'msg-search') {
         renderDetail();
@@ -523,6 +723,8 @@ async function init() {
         state.records = [];
         state.selectedId = null;
         state.filterSourceLabel = 'all';
+        state.compareBaseByRec.clear();
+        state.expandedDiffKeys.clear();
         state.mobileView = 'list';
         appEl.dataset.mobileView = 'list';
         renderAll();
@@ -538,6 +740,11 @@ async function init() {
 }
 
 // 交互事件绑定
+toggleStatsBtn?.addEventListener('click', () => {
+    state.showStatsBar = !state.showStatsBar;
+    renderStatsBar();
+});
+
 document.getElementById('btn-setup').addEventListener('click', () => {
     setupDrawerEl.classList.toggle('hidden');
 });
@@ -620,6 +827,7 @@ appEl.addEventListener('click', (e) => {
             state.filterSourceLabel = 'all';
         }
         renderFilterBars();
+        renderStatsBar();
         renderList();
         renderDetail();
         return;
@@ -632,6 +840,7 @@ appEl.addEventListener('click', (e) => {
             state.filterCategory = 'all';
         }
         renderFilterBars();
+        renderStatsBar();
         renderList();
         renderDetail();
         return;
@@ -656,6 +865,26 @@ appEl.addEventListener('click', (e) => {
         return;
     }
 
+    if (btn.dataset.action === 'toggle-diff-only') {
+        state.diffOnlyChanged = !state.diffOnlyChanged;
+        renderDetail();
+        return;
+    }
+
+    if (btn.dataset.toggleDiff) {
+        const k = btn.dataset.toggleDiff;
+        if (btn.dataset.autoOpen === '1') {
+            const ck = `closed:${k}`;
+            if (state.expandedDiffKeys.has(ck)) state.expandedDiffKeys.delete(ck);
+            else state.expandedDiffKeys.add(ck);
+        } else {
+            if (state.expandedDiffKeys.has(k)) state.expandedDiffKeys.delete(k);
+            else state.expandedDiffKeys.add(k);
+        }
+        renderDetail();
+        return;
+    }
+
     if (btn.dataset.toggleMsg) {
         const k = btn.dataset.toggleMsg;
         if (state.expandedMsgKeys.has(k)) state.expandedMsgKeys.delete(k);
@@ -666,6 +895,13 @@ appEl.addEventListener('click', (e) => {
 
     const r = state.records.find(x => x.id === state.selectedId);
     if (!r) return;
+
+    if (btn.dataset.action === 'copy-help-card') {
+        const baseRec = resolveCompareBase(r);
+        const cmp = baseRec ? compareRequestInputs(baseRec, r) : null;
+        copyText(buildDiagnosticCardMarkdown(r, cmp), btn);
+        return;
+    }
 
     if (btn.dataset.copyMsg !== undefined) {
         const m = r.messages?.[Number(btn.dataset.copyMsg)];
@@ -695,6 +931,9 @@ detailEl.addEventListener('change', (e) => {
     if (e.target.id === 'role-filter') {
         state.msgRoleFilter = e.target.value;
         updateInputMsgListOnly();
+    } else if (e.target.id === 'diff-base-select' && state.selectedId !== null) {
+        state.compareBaseByRec.set(state.selectedId, Number(e.target.value));
+        renderDetail();
     }
 });
 

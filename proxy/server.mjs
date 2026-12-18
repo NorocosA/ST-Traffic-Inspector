@@ -14,6 +14,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { classifyRequest } from '../core/classify.js';
+import { formatTimingBadge, hasVisibleMainOutput } from '../core/analytics.js';
 import { createSseAccumulator, extractRequestInput, parseJsonResponse, splitInlineThinkBlocks } from '../core/parser.js';
 import { extractRequestSecrets, redactText, redactUrl, sanitizeHeaders, sanitizePayload } from '../core/redact.js';
 import { classifyProxyTarget, resolveUpstreamUrl } from './router.mjs';
@@ -109,8 +110,9 @@ function buildExportMarkdown(records) {
                 ? `输入 ${r.usage.promptTokens ?? '?'} / 输出 ${r.usage.completionTokens}`
                 : `输入 ${r.usage.promptTokens ?? r.usage.totalTokens ?? '?'} Token`)
             : `输入约 ${r.totalInputChars} 字符 / 输出 ${(r.rawReply || '').length} 字符`;
+        const timingExtra = formatTimingBadge(r);
         lines.push(`## #${r.id} [${r.categoryLabel || '其他'} · ${r.sourceLabel} · ${r.taskLabel}] ${r.model || '(未指定模型)'}`);
-        lines.push(`- 时间：${new Date(r.startedAt).toLocaleTimeString()} | 耗时：${(r.durationMs / 1000).toFixed(2)}s | 状态：${r.status} (${r.httpStatus ?? '-'})`);
+        lines.push(`- 时间：${new Date(r.startedAt).toLocaleTimeString()} | 耗时：${(r.durationMs / 1000).toFixed(2)}s${timingExtra ? ` (${timingExtra})` : ''} | 状态：${r.status} (${r.httpStatus ?? '-'})`);
         lines.push(`- 真实上游：\`${r.url}\` | 流式：${r.stream ? '是' : '否'} | 路由模式：${r.routeMode}`);
         lines.push(`- 规模：${u}`);
         if (r.errorMessage) lines.push('', '### 上游报错原文', '```text', r.errorMessage, '```');
@@ -264,6 +266,19 @@ export function createProxyServer(options = {}) {
         }
         if (p === '/inspector/style.css') {
             serveStaticFile(res, 'style.css', 'text/css; charset=utf-8');
+            return;
+        }
+        if (p === '/inspector/core/analytics.js') {
+            const analyticsPath = path.join(__dirname, '..', 'core', 'analytics.js');
+            if (!fs.existsSync(analyticsPath)) {
+                res.statusCode = 404;
+                res.end('Not Found');
+                return;
+            }
+            res.statusCode = 200;
+            res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache');
+            fs.createReadStream(analyticsPath).pipe(res);
             return;
         }
         if (p === '/favicon.ico' || p === '/inspector/favicon.ico') {
@@ -476,6 +491,9 @@ export function createProxyServer(options = {}) {
                 rawResponsePreview: '',
                 responseContentType: '',
                 sseChunkCount: 0,
+                firstByteMs: null,
+                ttftMs: null,
+                firstContentMs: null,
                 responseHeaders: {},
             };
 
@@ -562,26 +580,38 @@ export function createProxyServer(options = {}) {
             for (; ;) {
                 const { done, value } = await reader.read();
                 if (done) break;
+                const chunkAt = Date.now();
                 const chunkBuf = Buffer.from(value);
                 if (!res.writableEnded) {
                     res.write(chunkBuf);
                 }
 
                 if (rec) {
+                    if (rec.firstByteMs === null && chunkBuf.length > 0) {
+                        rec.firstByteMs = Math.max(0, chunkAt - rec.startedAt);
+                    }
                     const textChunk = decoder.decode(value, { stream: true });
-                    if (sseAcc) sseAcc.pushText(textChunk);
+                    if (sseAcc) {
+                        sseAcc.pushText(textChunk);
+                        const snap = sseAcc.peek();
+                        if (rec.ttftMs === null && (snap.rawText.length > 0 || snap.reasoning.length > 0 || snap.toolCalls.length > 0)) {
+                            rec.ttftMs = Math.max(0, chunkAt - rec.startedAt);
+                        }
+                        if (rec.firstContentMs === null && hasVisibleMainOutput(snap)) {
+                            rec.firstContentMs = Math.max(0, chunkAt - rec.startedAt);
+                        }
+                        if (chunkAt - lastBroadcast > 280) {
+                            lastBroadcast = chunkAt;
+                            rec.durationMs = chunkAt - rec.startedAt;
+                            rec.rawReply = redactText(snap.rawText, requestSecrets);
+                            rec.reasoning = redactText(snap.reasoning, requestSecrets);
+                            rec.toolCalls = sanitizePayload(snap.toolCalls, { secrets: requestSecrets });
+                            rec.sseChunkCount = snap.chunkCount;
+                            broadcast('record', rec);
+                        }
+                    }
                     if (rawTextBuf.length < MAX_RAW_CHARS) {
                         rawTextBuf += textChunk.slice(0, MAX_RAW_CHARS - rawTextBuf.length);
-                    }
-                    const now = Date.now();
-                    if (sseAcc && now - lastBroadcast > 280) {
-                        lastBroadcast = now;
-                        const snap = sseAcc.peek();
-                        rec.durationMs = now - rec.startedAt;
-                        rec.rawReply = redactText(snap.rawText, requestSecrets);
-                        rec.reasoning = redactText(snap.reasoning, requestSecrets);
-                        rec.sseChunkCount = snap.chunkCount;
-                        broadcast('record', rec);
                     }
                 }
             }
@@ -622,6 +652,12 @@ export function createProxyServer(options = {}) {
         if (sseAcc) {
             const final = sseAcc.finish();
             const split = splitInlineThinkBlocks(final.rawText, final.reasoning);
+            if (rec.ttftMs === null && (final.rawText.length > 0 || final.reasoning.length > 0 || final.toolCalls.length > 0)) {
+                rec.ttftMs = Math.max(0, finishedAt - rec.startedAt);
+            }
+            if (rec.firstContentMs === null && hasVisibleMainOutput(final)) {
+                rec.firstContentMs = Math.max(0, finishedAt - rec.startedAt);
+            }
             rec.status = upstreamRes.ok && !final.errorMessage ? 'success' : 'error';
             rec.rawReply = redactText(final.rawText, requestSecrets);
             rec.cleanReply = redactText(split.contentWithoutThink, requestSecrets);

@@ -18,6 +18,7 @@
                 <div class="brand-sub">兼容 SillyTavern · Luker · TauriTavern · 手机局域网（免 TLS 证书 · 自动脱敏密钥 · 透明展示目标域名）</div>
             </div>
             <div class="top-actions">
+                <button type="button" class="btn" id="btn-toggle-stats" title="按大类/插件汇总本轮调用次数与开销">📊 统计</button>
                 <button type="button" class="btn btn-accent" id="btn-setup">接入指南 / 配置</button>
                 <button type="button" class="btn" id="btn-toggle-capture">暂停录制</button>
                 <button type="button" class="btn" id="btn-export-md">导出 MD</button>
@@ -80,6 +81,7 @@
                 <input type="search" id="list-search" class="input search" placeholder="筛选模型 / 大类 / 客户端 / 上游域名 / 关键词..." />
             </div>
             <div class="source-bar hidden" id="source-bar"></div>
+            <div class="stats-bar hidden" id="stats-bar"></div>
         </section>
 
         <main class="main">
