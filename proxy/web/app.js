@@ -95,10 +95,12 @@ async function copyText(text, btn) {
     } catch {
         const ta = document.createElement('textarea');
         ta.value = text;
+        ta.setAttribute('readonly', '');
         ta.style.position = 'fixed';
         ta.style.opacity = '0';
         document.body.appendChild(ta);
         ta.select();
+        ta.setSelectionRange(0, text.length);
         document.execCommand('copy');
         ta.remove();
     }
@@ -549,6 +551,7 @@ function renderDiffTab(r) {
                         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                             ${badgeHtml}
                             <span class="role role-${escapeHtml(row.role || 'user')}">${escapeHtml(row.role || 'unknown')}</span>
+                            ${row.roleChanged ? `<span class="diff-tag diff-tag-del">原 ${escapeHtml(row.baseRole)}</span>` : ''}
                             <span style="font-size:11px;color:#94a3b8;">#${row.index}${row.name ? ` · ${escapeHtml(row.name)}` : ''}</span>
                             <span style="font-size:11px;color:#94a3b8;">${escapeHtml(charStr)}</span>
                         </div>

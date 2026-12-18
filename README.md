@@ -6,8 +6,8 @@
 
 | 模式 | 适用场景 | 优点 | 边界 |
 | :--- | :--- | :--- | :--- |
-| **模式一：酒馆前端扩展（默认推荐）** | SillyTavern / TauriTavern 日常排错 | GitHub 一键安装、**不改任何 API 地址**、不多开进程、带 **JS 调用栈** 精准区分主对话与各插件后台调用（含隐藏同源 `iframe`） | 捕获「浏览器 → 酒馆后端」中间层（已自动提示后端二次转换）；外部直连 API 则为最终报文 |
-| **模式二：本地 HTTP 观测反代（方案 B）** | **Luker / TauriTavern / SillyTavern / 手机局域网** 进阶抓包 | **免 TLS 证书**，捕获 **100% 后端格式转换后的最终真实上游报文**，跨客户端通用，支持 JSONL 脱敏落盘不丢记录 | 需本地启动 `node proxy/server.mjs` 并修改客户端 Base URL 指向反代 |
+| **模式一：酒馆前端扩展（默认推荐）** | **SillyTavern / Luker / TauriTavern** 日常排错 | GitHub 一键安装、**不改任何 API 地址**、不多开进程、带 **JS 调用栈** 精准区分主对话与各插件后台调用（深度兼容 Luker `ws-delivery` 与 TT 原生拦截器及同源 `iframe`） | 捕获「浏览器 → 宿主后端」中间层（已自动提示二次转换）；外部直连与 TT 原生 Rust Agent 流量建议用模式二 |
+| **模式二：本地 HTTP 观测反代（方案 B）** | **Luker / TauriTavern（含 Agent）/ SillyTavern / 手机局域网** 进阶抓包 | **免 TLS 证书**，捕获 **100% 后端格式转换后的最终真实上游报文**，跨客户端通用，支持二进制媒体无损透传与 JSONL 脱敏落盘 | 需本地启动 `node proxy/server.mjs` 并修改客户端 Base URL 指向反代 |
 
 ---
 
@@ -39,6 +39,10 @@
    - **流式时间轴 & 缓存命中率**：实时采集 **首包延迟**、**首字延迟（TTFT）**、**思考阶段耗时 / 首正文延迟**、**吐字速度（tok/s 或 字/s）** 及服务端返回的 **缓存命中率 / 缓存写入 Token**。
    - **可折叠「📊 统计」开销汇总条**：按需展开查看当前会话累计调用次数、成败统计、总输入/输出字数、总 Token 与平均缓存命中率，支持点击各插件来源胶囊一键聚焦。
    - **一键「复制求助卡」（防剧透脱敏）**：生成 10 余行精简 Markdown 诊断卡片（含模型、耗时、TTFT、缓存对比结论、报错原文，**不含任何聊天正文与角色卡隐私**），可直接贴进 Discord 帖子求助。
+7. **Luker & TauriTavern 深度兼容（`v1.3.1`）**
+   - **同源 `iframe` 拦截顺序自适应**：兼容 Luker `ws-delivery.js` 与 TauriTavern 生产混淆版 `interceptors.js`，确保插件/脚本沙箱内请求永远位于宿主代理之上，不丢正文、不绕过抓包；
+   - **宿主协议与异常细节补齐**：识别 Luker 合并 `Content-Type` 头、HTTP 499 中止状态及内置 AI 扩展（`Luker 记忆图谱` / `编排器` / `角色助手` / `预设助手` / `工作台`）；识别 TauriTavern 休眠设置抽屉状态同步与 HTTP 200 合成错误（`tauritavern-error-*`）；
+   - **全量端点与二进制零阻塞保护**：补齐单数 `/api/vector/*`（`query` / `query-multi` / `insert` / `rerank`）、全量 `/api/sd/*`、生图/语音/Caption 端点，双端跳过二进制解码不卡死内存。
 
 ---
 
@@ -51,10 +55,10 @@
 | **剧情 / 变量** | 剧情推进、小剧场、导演、小手机、MVU 变量更新 | **小白X (`LittleWhiteBox`)**、**故事神谕 (`story-oracle`)**、**构画 (`ST-SevenDaysCal`)**、**Amily2号助手**、**狐神抚**、**MVU 变量更新 (`MagVarUpdate`)**（及龙血数据库剧情推进） | **柚月手机 (`yuzuki-phone`)**、**iPhonie (`ST-iPhonie`)**、**初月导演 (`random-event-director`)**（及世界引擎暗线推演） |
 | **改写 / 润色** | 段落精修、去 AI 味、审校盲审、前置清洗/去清水化 | **柏宝砚 (`ST-BaiBai-Inkwell`)**、**墨韵校样 (`Auto-Rewrite-Studio`)**、**卢克之光 (`subApi`)**、**故事神谕-校正** | L2 通用润色/杀八股插件自动归类 |
 | **生图 / 语音** | ComfyUI / NovelAI / OpenAI 生图、分镜提示词、TTS 语音合成 | **柏宝绘 (`ST-BaiBai-Image`)**（及小白X生图/TTS） | **月声TTS (`st-moonvoice-tts`)**、**魔女画匣 (`witch-paintbox`)**、**智库 / NAI神插件 (`zhiku-tavern-helper`)**、**SceneWeave**（及千千结/柚月手机/iPhonie 生图与 TTS 子任务） |
-| **向量 / 重排** | Embedding 向量化、Rerank 召回重排 | 自动捕获所有 `/embeddings`、`/rerank`、`/api/vectors/*`（含硅基流动等）并标注归属插件 | 同步覆盖上述插件的向量/重排请求 |
-| **探针 / 其他** | 缓存探针、副 API 连通性测试、未知后台脚本 | **GG缓存-探针**（隐藏 `about:blank` iframe 同步捕获）、各插件连通测试 | 未命中语义的通用后台请求 |
+| **向量 / 重排** | Embedding 向量化、Rerank 召回重排 | 自动捕获所有 `/embeddings`、`/rerank`、`/api/vector/*`（含 `query` / `query-multi` / `insert` / `rerank` / `kobold/embed` 及硅基流动）并标注归属插件 | 同步覆盖上述插件及 **Luker 记忆图谱** 的向量/重排请求 |
+| **探针 / 其他** | 缓存探针、副 API 连通性测试、未知后台脚本 | **GG缓存-探针**（隐藏 `about:blank` iframe 同步捕获）、各插件连通测试 | 未命中语义的通用后台请求（及 **Luker 工作台**） |
 
-> **覆盖协议与端点**：OpenAI Chat Completions / Responses / Anthropic Messages / Gemini `generateContent` / Decisions & SystemOne (`/decisions`, `/systemone`) / Embeddings / Rerank / ComfyUI `/api/sd/comfy/generate` / NovelAI `/ai/generate-image` & `/ai/encode-vibe` / OpenAI Images & Audio Speech / `/tts` / Breeze TTS 2 `/api/v1/breezetts2_cloning` / MiniMax `/v1/t2a_v2` / ElevenLabs `/v1/text-to-speech/*` / 火山引擎 `/api/v3/tts/unidirectional`。
+> **覆盖协议与端点**：OpenAI Chat Completions / Responses / Anthropic Messages / Gemini `generateContent` / NovelAI & Horde 文本补全 / Decisions & SystemOne (`/decisions`, `/systemone`) / Embeddings & Rerank (`/api/vector/*`, `/embeddings`, `/rerank`) / 全量 `/api/sd/*` & Google/OpenAI/OpenRouter/NovelAI 生图与 Caption 图生文 / OpenAI, Google, Azure, ElevenLabs, MiniMax, 火山引擎, Breeze TTS 2, Grok/MiMo 等语音端点。
 
 ---
 
@@ -117,5 +121,5 @@ proxy/                 # 零依赖独立本地 HTTP 反代网关与配套 Web �
 
 运行全量单元测试：
 ```bash
-node --test tests/inspector.test.mjs tests/proxy.test.mjs tests/analytics.test.mjs
+node --test tests/inspector.test.mjs tests/proxy.test.mjs tests/analytics.test.mjs tests/host-compat.test.mjs
 ```

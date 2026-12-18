@@ -17,7 +17,38 @@ const DEFAULT_SETTINGS = {
 };
 
 function getSTContext() {
-    return globalThis.SillyTavern?.getContext?.() ?? null;
+    return globalThis.SillyTavern?.getContext?.() ?? globalThis.Luker?.getContext?.() ?? null;
+}
+
+function isLukerHost() {
+    return Boolean(globalThis.__lukerDelivery || globalThis.Luker);
+}
+
+function isTauriTavernHost() {
+    return Boolean(globalThis.__TAURITAVERN__);
+}
+
+function isNativeFetchFn(fn) {
+    if (typeof fn !== 'function') return false;
+    try {
+        return /\[native code\]/.test(Function.prototype.toString.call(fn));
+    } catch {
+        return false;
+    }
+}
+
+function isHostIframeFetchReady(win) {
+    if (!win) return false;
+    if (isLukerHost()) return Boolean(win.__lukerFetchProxyDisposer);
+    if (isTauriTavernHost()) {
+        try {
+            // 生产版 TauriTavern 经 rspack 压缩混淆，不依赖函数名，直接判定宿主是否已替换掉原生 fetch
+            return typeof win.fetch === 'function' && !isNativeFetchFn(win.fetch);
+        } catch {
+            return false;
+        }
+    }
+    return true;
 }
 
 function loadSettings() {
@@ -80,12 +111,34 @@ function deriveIframeHint(iframe) {
     return src === 'about:blank' ? 'about-blank-iframe' : 'same-origin-iframe';
 }
 
-function tryInstallOnIframeWindow(win, iframe) {
+function tryInstallOnIframeWindow(win, iframe, options = {}) {
     if (!win || win === window) return;
     try {
-        if (typeof win.fetch === 'function') {
-            store.install(win, { sourceHint: deriveIframeHint(iframe) });
+        if (typeof win.fetch !== 'function') return;
+        // 兼容 Luker (ws-delivery.js) 与 TauriTavern (bootstrap.js) 的同源 iframe 拦截顺序：
+        // 若在宿主 MutationObserver/load 尚未给 iframe 安装其自身 fetch 代理前同步抢先包裹，
+        // 宿主后续会覆写到我们外层，导致 Luker 仅抓到空 {} 启动包、TT 完全绕过抓包。
+        if (!options.forceImmediate && (isLukerHost() || isTauriTavernHost()) && !isHostIframeFetchReady(win)) {
+            if (!win.__sttiIframeDeferred) {
+                try { win.__sttiIframeDeferred = true; } catch { /* ignore */ }
+                const retry = (force = false) => {
+                    try {
+                        const liveWin = origIframeContentWindowGetter
+                            ? origIframeContentWindowGetter.call(iframe)
+                            : iframe?.contentWindow;
+                        if (!liveWin || liveWin === window) return;
+                        if (!force && !isHostIframeFetchReady(liveWin)) return;
+                        tryInstallOnIframeWindow(liveWin, iframe, { forceImmediate: true });
+                    } catch {
+                        // 忽略跨域或已销毁 iframe
+                    }
+                };
+                queueMicrotask(() => retry(false));
+                setTimeout(() => retry(true), 0);
+            }
+            return;
         }
+        store.install(win, { sourceHint: deriveIframeHint(iframe) });
     } catch {
         // 忽略跨域 SecurityError 或已销毁 iframe
     }
@@ -112,20 +165,23 @@ function installIframeContentWindowHook() {
 
 function attachSameOriginIframe(iframe) {
     if (!iframe || iframe.tagName !== 'IFRAME') return;
-    const tryInstall = () => {
+    const tryInstall = (forceImmediate = false) => {
         try {
             const win = origIframeContentWindowGetter
                 ? origIframeContentWindowGetter.call(iframe)
                 : iframe.contentWindow;
-            tryInstallOnIframeWindow(win, iframe);
+            tryInstallOnIframeWindow(win, iframe, { forceImmediate });
         } catch {
             // 忽略跨域或已销毁 iframe
         }
     };
-    tryInstall();
+    tryInstall(false);
     if (!iframe.dataset.sttiObserved) {
         iframe.dataset.sttiObserved = '1';
-        iframe.addEventListener('load', tryInstall);
+        iframe.addEventListener('load', () => {
+            // 延后一个微任务，确保 Luker / TauriTavern 同步 load 监听器先重装宿主 fetch，再由本插件包在最外层
+            queueMicrotask(() => tryInstall(false));
+        });
     }
 }
 
@@ -168,6 +224,18 @@ globalThis.STTrafficInspector = {
 };
 
 let ui = null;
+let settingsEnabledCheckbox = null;
+
+function ensureTopWindowHostOrder() {
+    try {
+        // 仅在宿主于启动期覆盖过顶层 fetch（且尚未被其他扩展接管）时确保位于宿主之上
+        if (isLukerHost() && window.__lukerFetchProxyDisposer && window.fetch?.name === 'proxiedFetch') {
+            store.install(window);
+        }
+    } catch {
+        // 忽略不可写环境
+    }
+}
 
 function injectExtensionsMenu(openFn) {
     const MENU_ID = 'stti-ext-menu-item';
@@ -195,8 +263,10 @@ function injectExtensionsMenu(openFn) {
     };
 
     if (tryInject()) return;
+    let attempts = 0;
     const timer = setInterval(() => {
-        if (tryInject()) clearInterval(timer);
+        attempts += 1;
+        if (tryInject() || attempts >= 60) clearInterval(timer);
     }, 500);
 }
 
@@ -205,7 +275,7 @@ function injectSettingsPanel(openFn) {
     const tryInject = () => {
         const host = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
         if (!host) return false;
-        if (document.getElementById(PANEL_ID)) return true;
+        if (settingsEnabledCheckbox || document.getElementById(PANEL_ID)) return true;
 
         const cur = loadSettings();
         const wrap = document.createElement('div');
@@ -237,7 +307,8 @@ function injectSettingsPanel(openFn) {
             </div>
         `;
 
-        wrap.querySelector('#stti-opt-enabled')?.addEventListener('change', (e) => {
+        settingsEnabledCheckbox = wrap.querySelector('#stti-opt-enabled');
+        settingsEnabledCheckbox?.addEventListener('change', (e) => {
             const v = e.target.checked;
             store.setEnabled(v);
             saveSettings({ enabled: v });
@@ -260,13 +331,16 @@ function injectSettingsPanel(openFn) {
     };
 
     if (tryInject()) return;
+    let attempts = 0;
     const timer = setInterval(() => {
-        if (tryInject()) clearInterval(timer);
+        attempts += 1;
+        if (tryInject() || attempts >= 50) clearInterval(timer);
     }, 600);
 }
 
 function mountUI() {
     if (ui) return;
+    ensureTopWindowHostOrder();
     const latest = loadSettings();
     store.setEnabled(latest.enabled);
     store.setMaxRecords(latest.maxRecords);
@@ -275,7 +349,8 @@ function mountUI() {
         showFab: latest.showFab,
         onSettingsChange: (patch) => {
             saveSettings(patch);
-            const cb = document.getElementById('stti-opt-enabled');
+            // 直接同步节点引用，兼容 TauriTavern 抽屉关闭时将扩展设置 DOM 休眠至 DocumentFragment 的机制
+            const cb = settingsEnabledCheckbox || document.getElementById('stti-opt-enabled');
             if (cb && patch.enabled !== undefined) cb.checked = patch.enabled;
         },
     });

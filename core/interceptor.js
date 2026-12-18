@@ -113,7 +113,15 @@ export function createTrafficStore(initialOptions = {}) {
      */
     async function consumeClonedResponse(rec, clonedResp, requestSignal = null, requestSecrets = null) {
         const contentType = String(clonedResp.headers?.get?.('content-type') || '');
-        const isSse = /text\/event-stream/i.test(contentType) || (rec.stream && clonedResp.ok && !/application\/json/i.test(contentType));
+        const hasSseType = /text\/event-stream/i.test(contentType);
+        const hasJsonType = /application\/json/i.test(contentType);
+        // 兼容 Luker ws-delivery 合并大小写 Content-Type（如 "application/json; charset=utf-8, image/png" 或 "text/event-stream; charset=utf-8, application/json"）
+        const isBinaryType = /(?:^|,\s*)(?:(?:image|audio|video|binary)\/|application\/(?:octet-stream|zip|x-zip-compressed|pdf))/i.test(contentType);
+        const isSse = !isBinaryType && (
+            (hasSseType && !(hasJsonType && !clonedResp.ok)) ||
+            (rec.stream && clonedResp.ok && !hasJsonType)
+        );
+        const isHttpAborted = clonedResp.status === 499;
         let sseAcc = null;
         let sseRawSample = '';
         let firstByteMs = null;
@@ -180,7 +188,7 @@ export function createTrafficStore(initialOptions = {}) {
                 }
 
                 updateRecord(rec, {
-                    status: clonedResp.ok && !final.errorMessage ? 'success' : 'error',
+                    status: clonedResp.ok && !final.errorMessage ? 'success' : (isHttpAborted ? 'aborted' : 'error'),
                     httpStatus: clonedResp.status,
                     httpStatusText: clonedResp.statusText || '',
                     finishedAt,
@@ -202,13 +210,14 @@ export function createTrafficStore(initialOptions = {}) {
                 return;
             }
 
-            // 非文本二进制响应保护（如图片/音频/压缩包，含 NovelAI x-zip-compressed），跳过 UTF-8 文本解码避免内存膨胀与乱码
-            if (/^(image|audio|video|binary)\/|application\/(octet-stream|zip|x-zip-compressed|pdf)/i.test(contentType)) {
-                try { await clonedResp.body?.cancel?.(); } catch { /* ignore */ }
+            // 非文本二进制响应保护（如图片/音频/压缩包，含 NovelAI x-zip-compressed 与 Luker 合并头），跳过 UTF-8 文本解码避免内存膨胀与乱码
+            // 注意：clonedResp.body 是 resp.clone() 产生的 tee 分支，严禁 await cancel()（WHATWG Streams 规范下会等待主分支也结束而导致记录卡在 pending）
+            if (isBinaryType) {
+                try { clonedResp.body?.cancel?.().catch?.(() => {}); } catch { /* ignore */ }
                 const finishedAt = Date.now();
                 const summary = `[二进制响应已跳过：${contentType}]`;
                 updateRecord(rec, {
-                    status: clonedResp.ok ? 'success' : 'error',
+                    status: clonedResp.ok ? 'success' : (isHttpAborted ? 'aborted' : 'error'),
                     httpStatus: clonedResp.status,
                     httpStatusText: clonedResp.statusText || '',
                     finishedAt,
@@ -240,7 +249,7 @@ export function createTrafficStore(initialOptions = {}) {
                 const parsed = parseJsonResponse(parsedJson, { ok: clonedResp.ok });
                 const split = splitInlineThinkBlocks(parsed.rawText, parsed.reasoning);
                 updateRecord(rec, {
-                    status: clonedResp.ok && !parsed.errorMessage ? 'success' : 'error',
+                    status: clonedResp.ok && !parsed.errorMessage ? 'success' : (isHttpAborted ? 'aborted' : 'error'),
                     httpStatus: clonedResp.status,
                     httpStatusText: clonedResp.statusText || '',
                     finishedAt,
@@ -258,7 +267,7 @@ export function createTrafficStore(initialOptions = {}) {
             } else {
                 const safeText = redactText(text, requestSecrets);
                 updateRecord(rec, {
-                    status: clonedResp.ok ? 'success' : 'error',
+                    status: clonedResp.ok ? 'success' : (isHttpAborted ? 'aborted' : 'error'),
                     httpStatus: clonedResp.status,
                     httpStatusText: clonedResp.statusText || '',
                     finishedAt,

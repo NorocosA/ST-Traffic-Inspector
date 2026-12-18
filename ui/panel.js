@@ -98,10 +98,12 @@ async function copyText(text, btn) {
     } catch {
         const ta = document.createElement('textarea');
         ta.value = text;
+        ta.setAttribute('readonly', '');
         ta.style.position = 'fixed';
         ta.style.opacity = '0';
         document.body.appendChild(ta);
         ta.select();
+        ta.setSelectionRange(0, text.length);
         document.execCommand('copy');
         ta.remove();
         if (btn) {
@@ -1240,9 +1242,9 @@ export function createInspectorUI(store, options = {}) {
             updateFab();
             return;
         }
-        // 当用户在搜索框打字时避免打断焦点
+        // 当用户在搜索框打字或展开下拉菜单时避免重绘打断焦点（兼容流式刷新期间切换对比基准）
         const activeId = document.activeElement?.id;
-        if (activeId === 'stti-msg-search' || activeId === 'stti-list-search') {
+        if (activeId === 'stti-msg-search' || activeId === 'stti-list-search' || activeId === 'stti-diff-base' || activeId === 'stti-role-filter') {
             updateFab();
             renderFilterBars();
             renderList();

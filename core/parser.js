@@ -138,8 +138,16 @@ export function extractRequestInput(payload) {
             }
         }
     } else if (typeof payload.prompt === 'string') {
-        // Text Completion
+        // Text Completion / Image Caption / SD
         pushMsg('prompt', payload.prompt);
+    } else if (typeof payload.searchText === 'string') {
+        // SillyTavern / Luker / TauriTavern /api/vector/query & query-multi
+        pushMsg('query', payload.searchText);
+    } else if (Array.isArray(payload.items) && payload.items.length > 0) {
+        // SillyTavern / Luker / TauriTavern /api/vector/insert & /api/backends/kobold/embed
+        payload.items.forEach((item, idx) => {
+            pushMsg(`item#${idx + 1}`, typeof item === 'string' ? item : item?.text ?? item);
+        });
     } else if (typeof payload.query === 'string') {
         // Rerank / Vector query
         pushMsg('query', payload.query);
@@ -172,6 +180,10 @@ export function extractRequestInput(payload) {
         'tool_choice',
         'response_format',
         'top_n',
+        'topK',
+        'threshold',
+        'collectionId',
+        'source',
         'return_documents',
         'encoding_format',
         'dimensions',
@@ -383,6 +395,10 @@ export function parseJsonResponse(data, options = {}) {
         } else if (typeof choice?.text === 'string') {
             result.rawText = choice.text;
         }
+        // TauriTavern 非静默请求失败时会以 HTTP 200 返回 id="tauritavern-error-..." 的合成错误补全
+        if (!result.errorMessage && typeof data.id === 'string' && data.id.startsWith('tauritavern-error-')) {
+            result.errorMessage = result.rawText || 'TauriTavern 上游生成失败';
+        }
         return result;
     }
 
@@ -522,6 +538,14 @@ export function parseJsonResponse(data, options = {}) {
         result.rawText = `[生图返回：${data.images.length} 张图像]`;
         return result;
     }
+    if (typeof data.caption === 'string') {
+        result.rawText = data.caption;
+        return result;
+    }
+    if (Array.isArray(data.metadata) && Array.isArray(data.hashes)) {
+        result.rawText = `[向量检索命中：${data.hashes.length} 条]\n${JSON.stringify(data.metadata.slice(0, 10), null, 2)}`;
+        return result;
+    }
     if (typeof data.content === 'string') {
         result.rawText = data.content;
         return result;
@@ -569,6 +593,9 @@ export function createSseAccumulator() {
             errorMessage = typeof json.error === 'string'
                 ? json.error
                 : json.error.message || JSON.stringify(json.error);
+        } else if (typeof json?.id === 'string' && json.id.startsWith('tauritavern-error-')) {
+            const ttErr = json?.choices?.[0]?.delta?.content ?? json?.choices?.[0]?.message?.content;
+            errorMessage = typeof ttErr === 'string' && ttErr.trim() ? ttErr.trim() : 'TauriTavern 上游流式生成失败';
         }
 
         const u = normalizeUsage(json?.usage ?? json?.usageMetadata ?? json?.message?.usage ?? json?.response?.usage);

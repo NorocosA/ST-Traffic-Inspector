@@ -8,8 +8,8 @@
  * 4. 防剧透脱敏求助卡片生成（buildDiagnosticCardMarkdown）
  */
 
-const INLINE_THINK_CLOSED_RE = /<(?:think|thinking|thought|think_nya|think_fox|lk_cot|fix_think)\b[^>]*>[\s\S]*?<\/(?:think|thinking|thought|think_nya|think_fox|lk_cot|fix_think)\s*>/gi;
-const INLINE_THINK_OPEN_RE = /^<(?:think|thinking|thought|think_nya|think_fox|lk_cot|fix_think)\b[^>]*>/i;
+const INLINE_THINK_CLOSED_RE = /<(?:think|thinking|thought|think_nya|think_fox~?|lk_cot|fix_think)\b[^>]*>[\s\S]*?<\/(?:think|thinking|thought|think_nya|think_fox~?|lk_cot|fix_think)\s*>/gi;
+const INLINE_THINK_OPEN_RE = /^<(?:think|thinking|thought|think_nya|think_fox~?|lk_cot|fix_think)\b[^>]*>/i;
 
 /**
  * 判断流式增量快照是否已输出非思考可见正文或工具调用（用于区分首字 TTFT 与首正文延迟）。
@@ -392,8 +392,12 @@ export function compareRequestInputs(baseRec, currRec) {
                     currChars: cChars,
                     charDelta: cChars - bChars,
                     diffOffset,
-                    baseSnippet: diffOffset >= 0 ? snippetAround(bm.content || '', diffOffset) : '(仅工具调用或 name 字段变化)',
-                    currSnippet: diffOffset >= 0 ? snippetAround(cm.content || '', diffOffset) : '(仅工具调用或 name 字段变化)',
+                    baseSnippet: diffOffset >= 0
+                        ? snippetAround(bm.content || '', diffOffset)
+                        : (roleChanged ? `(角色 role: ${bm.role || 'unknown'})` : '(仅工具调用或 name 字段变化)'),
+                    currSnippet: diffOffset >= 0
+                        ? snippetAround(cm.content || '', diffOffset)
+                        : (roleChanged ? `(角色 role: ${cm.role || 'unknown'})` : '(仅工具调用或 name 字段变化)'),
                     baseMsg: bm,
                     currMsg: cm,
                 };

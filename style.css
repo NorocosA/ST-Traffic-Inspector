@@ -9,7 +9,7 @@
     position: fixed;
     right: 18px;
     top: calc(100dvh - 130px);
-    z-index: 9990;
+    z-index: 25000;
     display: inline-flex;
     align-items: center;
     gap: 6px;

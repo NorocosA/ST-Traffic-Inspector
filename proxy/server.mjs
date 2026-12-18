@@ -549,13 +549,20 @@ export function createProxyServer(options = {}) {
         });
 
         const contentType = String(upstreamRes.headers.get('content-type') || '');
-        const isSse = /text\/event-stream/i.test(contentType) || Boolean(rec?.stream && upstreamRes.ok && !/application\/json/i.test(contentType));
+        const hasSseType = /text\/event-stream/i.test(contentType);
+        const hasJsonType = /application\/json/i.test(contentType);
+        const isBinaryType = /(?:^|,\s*)(?:(?:image|audio|video|binary)\/|application\/(?:octet-stream|zip|x-zip-compressed|pdf))/i.test(contentType);
+        const isSse = !isBinaryType && (
+            (hasSseType && !(hasJsonType && !upstreamRes.ok)) ||
+            Boolean(rec?.stream && upstreamRes.ok && !hasJsonType)
+        );
+        const isHttpAborted = upstreamRes.status === 499;
 
         // 无 body 响应
         if (!upstreamRes.body) {
             res.end();
             if (rec) {
-                rec.status = upstreamRes.ok ? 'success' : 'error';
+                rec.status = upstreamRes.ok ? 'success' : (isHttpAborted ? 'aborted' : 'error');
                 rec.httpStatus = upstreamRes.status;
                 rec.httpStatusText = upstreamRes.statusText || '';
                 rec.finishedAt = Date.now();
@@ -568,11 +575,12 @@ export function createProxyServer(options = {}) {
             return;
         }
 
-        // 零延迟流式逐块转发 + 同步旁路解析
+        // 零延迟流式逐块转发 + 同步旁路解析（对图片/音频/压缩包等二进制响应仅原样透传字节，不解码为 UTF-8 防内存膨胀）
         const reader = upstreamRes.body.getReader();
-        const decoder = new TextDecoder();
+        const decoder = isBinaryType ? null : new TextDecoder();
         const sseAcc = isSse && rec ? createSseAccumulator() : null;
         let rawTextBuf = '';
+        let binaryByteCount = 0;
         const MAX_RAW_CHARS = isSse ? 250000 : 4 * 1024 * 1024;
         let lastBroadcast = 0;
 
@@ -589,6 +597,10 @@ export function createProxyServer(options = {}) {
                 if (rec) {
                     if (rec.firstByteMs === null && chunkBuf.length > 0) {
                         rec.firstByteMs = Math.max(0, chunkAt - rec.startedAt);
+                    }
+                    if (isBinaryType) {
+                        binaryByteCount += chunkBuf.length;
+                        continue;
                     }
                     const textChunk = decoder.decode(value, { stream: true });
                     if (sseAcc) {
@@ -621,12 +633,31 @@ export function createProxyServer(options = {}) {
             if (rec) {
                 const finishedAt = Date.now();
                 const isAbort = streamErr?.name === 'AbortError' || abortController.signal.aborted;
-                rec.status = isAbort ? 'aborted' : 'error';
+                let completedBeforeAbort = false;
+                if (sseAcc) {
+                    const partial = sseAcc.finish();
+                    const split = splitInlineThinkBlocks(partial.rawText, partial.reasoning);
+                    const hasOutput = Boolean(partial.rawText || partial.reasoning || partial.toolCalls.length > 0);
+                    if (isAbort && upstreamRes.ok && !partial.errorMessage && (partial.sawDone || (partial.finishReason && hasOutput))) {
+                        completedBeforeAbort = true;
+                    }
+                    rec.rawReply = redactText(partial.rawText, requestSecrets);
+                    rec.cleanReply = redactText(split.contentWithoutThink, requestSecrets);
+                    rec.reasoning = redactText(split.reasoning, requestSecrets);
+                    rec.toolCalls = sanitizePayload(partial.toolCalls, { secrets: requestSecrets });
+                    rec.usage = partial.usage;
+                    rec.finishReason = partial.finishReason;
+                    rec.rawResponsePreview = redactText(rawTextBuf, requestSecrets);
+                    rec.sseChunkCount = partial.chunkCount;
+                }
+                rec.status = completedBeforeAbort ? 'success' : (isAbort ? 'aborted' : 'error');
                 rec.httpStatus = upstreamRes.status;
                 rec.httpStatusText = upstreamRes.statusText || '';
                 rec.finishedAt = finishedAt;
                 rec.durationMs = finishedAt - rec.startedAt;
-                rec.errorMessage = redactText(`流式传输中断: ${streamErr instanceof Error ? streamErr.message : String(streamErr)}`, requestSecrets);
+                rec.responseContentType = contentType;
+                rec.responseHeaders = sanitizeHeaders(respHeadersSanitized, requestSecrets);
+                rec.errorMessage = completedBeforeAbort ? '' : redactText(`流式传输中断: ${streamErr instanceof Error ? streamErr.message : String(streamErr)}`, requestSecrets);
                 broadcast('record', rec);
                 appendPersistedRecord(rec);
             }
@@ -635,7 +666,7 @@ export function createProxyServer(options = {}) {
 
         if (!rec) return;
 
-        const tail = decoder.decode();
+        const tail = decoder ? decoder.decode() : '';
         if (tail) {
             if (sseAcc) sseAcc.pushText(tail);
             if (rawTextBuf.length < MAX_RAW_CHARS) rawTextBuf += tail;
@@ -649,7 +680,15 @@ export function createProxyServer(options = {}) {
         rec.responseContentType = contentType;
         rec.responseHeaders = sanitizeHeaders(respHeadersSanitized, requestSecrets);
 
-        if (sseAcc) {
+        if (isBinaryType) {
+            const kb = (binaryByteCount / 1024).toFixed(1);
+            const summary = `[二进制响应已原样透传：${contentType}，共 ${kb} KB]`;
+            rec.status = upstreamRes.ok ? 'success' : (isHttpAborted ? 'aborted' : 'error');
+            rec.rawReply = upstreamRes.ok ? summary : '';
+            rec.cleanReply = upstreamRes.ok ? summary : '';
+            rec.errorMessage = upstreamRes.ok ? '' : `HTTP ${upstreamRes.status} ${upstreamRes.statusText}`;
+            rec.rawResponsePreview = summary;
+        } else if (sseAcc) {
             const final = sseAcc.finish();
             const split = splitInlineThinkBlocks(final.rawText, final.reasoning);
             if (rec.ttftMs === null && (final.rawText.length > 0 || final.reasoning.length > 0 || final.toolCalls.length > 0)) {
@@ -658,7 +697,7 @@ export function createProxyServer(options = {}) {
             if (rec.firstContentMs === null && hasVisibleMainOutput(final)) {
                 rec.firstContentMs = Math.max(0, finishedAt - rec.startedAt);
             }
-            rec.status = upstreamRes.ok && !final.errorMessage ? 'success' : 'error';
+            rec.status = upstreamRes.ok && !final.errorMessage ? 'success' : (isHttpAborted ? 'aborted' : 'error');
             rec.rawReply = redactText(final.rawText, requestSecrets);
             rec.cleanReply = redactText(split.contentWithoutThink, requestSecrets);
             rec.reasoning = redactText(split.reasoning, requestSecrets);
@@ -678,7 +717,7 @@ export function createProxyServer(options = {}) {
             if (parsedJson && typeof parsedJson === 'object') {
                 const parsed = parseJsonResponse(parsedJson, { ok: upstreamRes.ok });
                 const split = splitInlineThinkBlocks(parsed.rawText, parsed.reasoning);
-                rec.status = upstreamRes.ok && !parsed.errorMessage ? 'success' : 'error';
+                rec.status = upstreamRes.ok && !parsed.errorMessage ? 'success' : (isHttpAborted ? 'aborted' : 'error');
                 rec.rawReply = redactText(parsed.rawText, requestSecrets);
                 rec.cleanReply = redactText(split.contentWithoutThink, requestSecrets);
                 rec.reasoning = redactText(split.reasoning, requestSecrets);
@@ -689,7 +728,7 @@ export function createProxyServer(options = {}) {
                 rec.rawResponsePreview = JSON.stringify(sanitizePayload(parsedJson, { secrets: requestSecrets }), null, 2);
             } else {
                 const safeText = redactText(rawTextBuf, requestSecrets);
-                rec.status = upstreamRes.ok ? 'success' : 'error';
+                rec.status = upstreamRes.ok ? 'success' : (isHttpAborted ? 'aborted' : 'error');
                 rec.rawReply = upstreamRes.ok ? safeText : '';
                 rec.cleanReply = upstreamRes.ok ? safeText : '';
                 rec.errorMessage = upstreamRes.ok ? '' : (safeText || `HTTP ${upstreamRes.status} ${upstreamRes.statusText}`);

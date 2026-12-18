@@ -68,26 +68,41 @@ export function matchAiEndpoint(rawUrl, method = 'GET') {
             pathname === '/api/backends/kobold/generate' ||
             pathname === '/api/backends/koboldhorde/generate' ||
             pathname === '/api/backends/novelai/generate' ||
-            pathname === '/api/backends/horde/generate'
+            pathname === '/api/novelai/generate' ||
+            pathname === '/api/backends/horde/generate' ||
+            pathname === '/api/horde/generate-text'
         ) {
             return { capture: true, transport, kind: 'text' };
         }
-        if (/^\/api\/vectors\/(query|insert|list|retrieve)/i.test(pathname)) {
+        if (/^\/api\/vectors?\/rerank\/?$/i.test(pathname)) {
+            return { capture: true, transport, kind: 'rerank' };
+        }
+        if (
+            /^\/api\/vectors?\/(query|query-multi|query-by-vector|insert|list|retrieve|test)\/?$/i.test(pathname) ||
+            pathname === '/api/backends/kobold/embed'
+        ) {
             return { capture: true, transport, kind: 'embedding' };
         }
         if (
-            pathname === '/api/sd/comfy/generate' ||
-            pathname === '/api/sd/generate' ||
-            pathname === '/api/novelai/generate-image'
+            /^\/api\/sd\/.*generate/i.test(pathname) ||
+            /^\/api\/(google|openai|novelai|horde)\/generate-(image|video)\/?$/i.test(pathname) ||
+            pathname === '/api/openrouter/image/generate'
         ) {
             return { capture: true, transport, kind: 'image' };
         }
         if (
-            /^\/api\/tts\/(generate|speak|synthesize|openai)/i.test(pathname) ||
-            pathname === '/api/openai/generate-voice' ||
-            /^\/api\/speech\/generate/i.test(pathname)
+            /^\/api\/tts\/.*(generate|speak|synthesize|openai)/i.test(pathname) ||
+            /^\/api\/(openai|google|novelai|volcengine|minimax)\/.*(generate-voice|generate-native-tts|transcribe-audio)\/?$/i.test(pathname) ||
+            /^\/api\/speech\/.*(generate|synthesize)\/?$/i.test(pathname) ||
+            pathname === '/api/azure/generate'
         ) {
             return { capture: true, transport, kind: 'audio' };
+        }
+        if (
+            /^\/api\/(openai|google|anthropic|horde)\/caption-image\/?$/i.test(pathname) ||
+            pathname === '/api/extra/caption'
+        ) {
+            return { capture: true, transport, kind: 'chat' };
         }
         if (/^\/api\/(openai|google|openrouter|deepseek|volcengine|minimax)\/.*generate/i.test(pathname)) {
             return { capture: true, transport, kind: 'chat' };
@@ -101,6 +116,7 @@ export function matchAiEndpoint(rawUrl, method = 'GET') {
                     // ignore malformed percent encoding
                 }
             }
+            innerUrl = innerUrl.replace(/^(https?):\/(?!\/)/i, '$1://');
             if (/^https?:\/\//i.test(innerUrl)) {
                 const innerMatched = matchAiEndpoint(innerUrl, upperMethod);
                 if (innerMatched.capture) {
@@ -262,6 +278,8 @@ function resolveOriginatorFromStack(stack) {
             isLwbOrigin: false,
             lwbStackHint: '',
             isBuiltInSummary: false,
+            builtInExt: '',
+            builtInExtStack: '',
             isMainChatHostFlow: false,
             isQuietHostFlow: false,
             isCustomRequest: false,
@@ -270,15 +288,15 @@ function resolveOriginatorFromStack(stack) {
 
     const lines = stack.map(s => String(s));
     const hostSenderIdx = lines.findIndex(l =>
-        /\/scripts\/(openai|custom-request|textgen-settings|kai-settings|nai-settings|horde)\.js|\/scripts\/extensions\/(?!third-party\/)|sendOpenAIRequest|sendGenerationRequest/i.test(l),
+        /\/scripts\/(openai|custom-request(?:-core)?|generate-task|embedding-service|textgen-settings|kai-settings|nai-settings|horde)\.js|\/scripts\/extensions\/(?!third-party\/)|sendOpenAIRequest|sendGenerationRequest/i.test(l),
     );
     const jsrFetchIdx = lines.findIndex(l => /\/scripts\/extensions\/third-party\/js-slash-runner\//i.test(l));
     const cutoffIdx = hostSenderIdx >= 0 ? hostSenderIdx : jsrFetchIdx;
     const hostAndBelow = hostSenderIdx >= 0 ? lines.slice(hostSenderIdx) : lines;
     const candidateLines = cutoffIdx >= 0 ? lines.slice(cutoffIdx + 1) : lines;
 
-    const isCustomRequest = hostAndBelow.some(l => /\/scripts\/custom-request\.js/i.test(l));
-    const isQuietHostFlow = hostAndBelow.some(l => /\b(generateRaw|generateRawData|generateQuietPrompt)\b/i.test(l));
+    const isCustomRequest = hostAndBelow.some(l => /\/scripts\/(custom-request(?:-core)?|generate-task)\.js/i.test(l));
+    const isQuietHostFlow = hostAndBelow.some(l => /\b(generateRaw|generateRawData|generateQuietPrompt|generateTask)\b/i.test(l));
     const hasMainStreamingFrame = hostAndBelow.some(l =>
         /\b(sendStreamingRequest|generateTextGenWithStreaming|generateNovelWithStreaming|generateKoboldWithStreaming)\b/i.test(l),
     );
@@ -298,6 +316,17 @@ function resolveOriginatorFromStack(stack) {
     let isLwbOrigin = false;
     let lwbStackHint = '';
     const isBuiltInSummary = hostAndBelow.some(l => /\/extensions\/(memory|summarize)\//i.test(l));
+    let builtInExt = '';
+    let builtInExtStack = '';
+    for (let i = hostAndBelow.length - 1; i >= 0; i--) {
+        const bm = hostAndBelow[i].match(/\/scripts\/extensions\/(?!third-party\/)([^/?#]+)\//i);
+        if (bm) {
+            builtInExt = decodeURIComponent(bm[1]).toLowerCase();
+            const esc = bm[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            builtInExtStack = hostAndBelow.filter(l => new RegExp(`/scripts/extensions/${esc}/`, 'i').test(l)).join('\n');
+            break;
+        }
+    }
 
     // 自底向上（从最外层调用方往里找）锁定真正的请求发起者
     for (let i = candidateLines.length - 1; i >= 0; i--) {
@@ -374,6 +403,8 @@ function resolveOriginatorFromStack(stack) {
         isLwbOrigin,
         lwbStackHint,
         isBuiltInSummary,
+        builtInExt,
+        builtInExtStack,
         isMainChatHostFlow,
         isQuietHostFlow,
         isCustomRequest,
@@ -553,20 +584,31 @@ function classifyRequestInner(ctx, precomputed) {
     const matched = runRecognizers(env);
     if (matched) return matched;
 
-    // 2. 通用协议类型兜底（向量 / 重排 / 生图 / 语音）
+    // 2. 通用协议类型兜底（向量 / 重排 / 生图 / 语音 / 图生文）
+    if (/\/api\/(?:(?:openai|google|anthropic|horde)\/caption-image|extra\/caption)\b/i.test(env.url)) {
+        return {
+            sourceId: 'other-ext',
+            sourceLabel: '图像识别',
+            taskLabel: '图像描述 (Caption)',
+            categoryId: 'media',
+            badgeClass: 'stti-badge-aux',
+        };
+    }
     if (kind === 'embedding') {
+        const isMemoryGraph = origin.builtInExt === 'memory-graph';
         return {
             sourceId: 'vector',
-            sourceLabel: '向量检索',
-            taskLabel: '向量嵌入/查询',
+            sourceLabel: isMemoryGraph ? 'Luker 记忆图谱' : '向量检索',
+            taskLabel: isMemoryGraph ? '记忆图谱-向量嵌入/查询' : '向量嵌入/查询',
             badgeClass: 'stti-badge-aux',
         };
     }
     if (kind === 'rerank') {
+        const isMemoryGraph = origin.builtInExt === 'memory-graph';
         return {
             sourceId: 'vector',
-            sourceLabel: '记忆召回',
-            taskLabel: '结果重排 (Rerank)',
+            sourceLabel: isMemoryGraph ? 'Luker 记忆图谱' : '记忆召回',
+            taskLabel: isMemoryGraph ? '记忆图谱-结果重排' : '结果重排 (Rerank)',
             badgeClass: 'stti-badge-aux',
         };
     }
@@ -587,7 +629,7 @@ function classifyRequestInner(ctx, precomputed) {
         };
     }
 
-    // 3. 其他第三方扩展自动识别（排除酒馆主对话宿主流程及流式正文）
+    // 3. 其他第三方扩展与 Luker/酒馆内置 AI 扩展识别（排除酒馆主对话宿主流程及流式正文）
     const isTavernStreamingMainChat =
         transport === 'tavern-backend' &&
         kind === 'chat' &&
@@ -602,6 +644,54 @@ function classifyRequestInner(ctx, precomputed) {
             taskLabel: origin.thirdPartyExt,
             badgeClass: 'stti-badge-aux',
         };
+    }
+    if (origin.builtInExt && !origin.isMainChatHostFlow) {
+        if (origin.builtInExt === 'memory-graph') {
+            return {
+                sourceId: 'other-ext',
+                sourceLabel: 'Luker 记忆图谱',
+                taskLabel: '记忆图谱-抽取/归纳',
+                categoryId: 'memory',
+                badgeClass: 'stti-badge-baibai',
+            };
+        }
+        if (origin.builtInExt === 'orchestrator') {
+            const isMainAgent = /generateTaskStreamForMainAgent/i.test(origin.builtInExtStack);
+            return {
+                sourceId: isMainAgent ? 'main' : 'other-ext',
+                sourceLabel: isMainAgent ? '主对话' : 'Luker 编排器',
+                taskLabel: isMainAgent ? 'Luker 编排器-主代理' : 'Luker 编排器-节点任务',
+                categoryId: isMainAgent ? 'chat' : 'plot',
+                badgeClass: isMainAgent ? 'stti-badge-main' : 'stti-badge-aux',
+            };
+        }
+        if (origin.builtInExt === 'character-editor-assistant') {
+            return {
+                sourceId: 'other-ext',
+                sourceLabel: 'Luker 角色助手',
+                taskLabel: '角色卡编辑助手',
+                categoryId: 'rewrite',
+                badgeClass: 'stti-badge-aux',
+            };
+        }
+        if (origin.builtInExt === 'completion-preset-assistant') {
+            return {
+                sourceId: 'other-ext',
+                sourceLabel: 'Luker 预设助手',
+                taskLabel: '预设编辑助手',
+                categoryId: 'rewrite',
+                badgeClass: 'stti-badge-aux',
+            };
+        }
+        if (origin.builtInExt === 'workbench') {
+            return {
+                sourceId: 'other-ext',
+                sourceLabel: 'Luker 工作台',
+                taskLabel: '工作台辅助生成',
+                categoryId: 'probe',
+                badgeClass: 'stti-badge-aux',
+            };
+        }
     }
     if (origin.isBuiltInSummary && !origin.isMainChatHostFlow) {
         return {
