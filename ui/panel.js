@@ -7,6 +7,7 @@ import {
     compareRequestInputs,
     computeLineDiff,
     computeTimingMetrics,
+    describeErrorStatus,
     findDefaultCompareTarget,
     formatCharsShort,
     formatDurationShort,
@@ -501,13 +502,14 @@ export function createInspectorUI(store, options = {}) {
 
         listEl.innerHTML = items.map(r => {
             const active = r.id === selectedId ? 'active' : '';
+            const errInfo = r.status === 'error' ? describeErrorStatus(r) : null;
             const statusIcon = r.status === 'pending'
                 ? '<span class="stti-status stti-st-pending">进行中…</span>'
                 : r.status === 'success'
                     ? '<span class="stti-status stti-st-ok">成功</span>'
                     : r.status === 'aborted'
                         ? '<span class="stti-status stti-st-abort">已中止</span>'
-                        : `<span class="stti-status stti-st-err">失败 ${r.httpStatus || ''}</span>`;
+                        : `<span class="stti-status stti-st-err" title="${escapeHtml(errInfo.headerSuffix)}">${escapeHtml(errInfo.badgeText)}</span>`;
             const outChars = r.rawReply.length + getToolCallsCharCount(r.toolCalls);
             const tm = computeTimingMetrics(r);
             const usageStr = r.usage
@@ -544,10 +546,11 @@ export function createInspectorUI(store, options = {}) {
         const parts = [];
 
         if (r.errorMessage) {
+            const errInfo = describeErrorStatus(r);
             parts.push(`
                 <div class="stti-card stti-card-error">
                     <div class="stti-card-head">
-                        <strong>报错信息 (HTTP ${r.httpStatus ?? '-'})</strong>
+                        <strong>报错信息 (${escapeHtml(errInfo.headerSuffix)})</strong>
                         <button type="button" class="stti-btn-mini" data-copy-field="error">复制</button>
                     </div>
                     <pre class="stti-pre">${escapeHtml(r.errorMessage)}</pre>
@@ -933,7 +936,7 @@ export function createInspectorUI(store, options = {}) {
                     <div><span>来源归类：</span><strong>${escapeHtml(r.sourceLabel)} / ${escapeHtml(r.taskLabel)}</strong></div>
                     <div><span>通道类型：</span><strong>${r.transport === 'tavern-backend' ? '酒馆后端转发 (Same-Origin · 转换前中间层)' : '浏览器直连外部端点 (Direct External · 最终真实报文)'}</strong></div>
                     <div><span>请求地址：</span><code>${escapeHtml(r.url)}</code></div>
-                    <div><span>HTTP 状态：</span><strong>${r.httpStatus ?? '-'} ${escapeHtml(r.httpStatusText)}</strong></div>
+                    <div><span>HTTP 状态：</span><strong>${r.httpStatus ?? '-'} ${escapeHtml(r.httpStatusText)}${r.status === 'error' ? escapeHtml(describeErrorStatus(r).diagNote) : ''}</strong></div>
                     <div><span>流式时间轴：</span><strong>${escapeHtml(timingRow)}</strong></div>
                     ${cacheRow ? `<div><span>缓存统计：</span><strong class="stti-cache-ok">${escapeHtml(cacheRow)}</strong></div>` : ''}
                     <div><span>Token 统计：</span><strong>${r.usage ? escapeHtml(JSON.stringify(r.usage)) : '服务端未返回 usage 字段'}</strong></div>

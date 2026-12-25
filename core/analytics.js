@@ -109,6 +109,84 @@ export function computeTimingMetrics(rec) {
 }
 
 /**
+ * 将失败记录的 HTTP 状态与报错语义归一化为清晰角标，避免 HTTP 200 开流后断流或响应体/流内报错被误显示成「失败 200」。
+ * @param {any} rec
+ * @returns {{ badgeText: string, headerSuffix: string, diagNote: string, upstreamCode: number | null, isStreamBreak: boolean }}
+ */
+export function describeErrorStatus(rec) {
+    const httpStatus = Number(rec?.httpStatus);
+    const hasHttpStatus = Number.isFinite(httpStatus) && httpStatus > 0;
+    const errMsg = String(rec?.errorMessage || '');
+    const isStreamBreak = /(?:premature close|流式连接中断|流式传输中断|响应读取中断|network error|err_incomplete_chunked_encoding|econnreset|socket hang up|\bterminated\b)/i.test(errMsg);
+
+    // 仅从报错文本中提取明确的 4xx/5xx 上游错误码（如 [503 UNAVAILABLE]、[429]、HTTP 502、code: 500）
+    let upstreamCode = null;
+    const codeMatch = errMsg.match(/(?:\[\s*([45]\d{2})(?:\s+[A-Z_]+)?\s*\]|(?:HTTP|Upstream|status|code|错误码)[\s:=：]{1,3}([45]\d{2})\b)/i);
+    if (codeMatch) {
+        const parsed = Number(codeMatch[1] || codeMatch[2]);
+        if (Number.isFinite(parsed) && parsed >= 400 && parsed <= 599) {
+            upstreamCode = parsed;
+        }
+    }
+
+    if (hasHttpStatus && httpStatus >= 400) {
+        return {
+            badgeText: `失败 ${httpStatus}`,
+            headerSuffix: `HTTP ${httpStatus}`,
+            diagNote: '',
+            upstreamCode: httpStatus,
+            isStreamBreak,
+        };
+    }
+
+    if (hasHttpStatus && httpStatus >= 200 && httpStatus < 300) {
+        if (isStreamBreak) {
+            return {
+                badgeText: '断流',
+                headerSuffix: `HTTP ${httpStatus} 开流后中断`,
+                diagNote: `（已收到 HTTP ${httpStatus} 响应头开流，但传输中途连接被上游提前断开）`,
+                upstreamCode: null,
+                isStreamBreak: true,
+            };
+        }
+        if (upstreamCode !== null) {
+            return {
+                badgeText: `失败 ${upstreamCode}`,
+                headerSuffix: `上游 ${upstreamCode} · 外层 HTTP ${httpStatus}`,
+                diagNote: `（外层 HTTP ${httpStatus} 建连，但响应体/SSE 流内返回了上游错误码 ${upstreamCode}）`,
+                upstreamCode,
+                isStreamBreak: false,
+            };
+        }
+        return {
+            badgeText: rec?.stream ? '流内报错' : '响应报错',
+            headerSuffix: `HTTP ${httpStatus} · 响应体内报错`,
+            diagNote: `（外层 HTTP ${httpStatus}，但后端或上游在响应体/SSE 流内返回了报错信息）`,
+            upstreamCode: null,
+            isStreamBreak: false,
+        };
+    }
+
+    if (!hasHttpStatus) {
+        return {
+            badgeText: '连接失败',
+            headerSuffix: '未收到 HTTP 响应',
+            diagNote: '',
+            upstreamCode: null,
+            isStreamBreak,
+        };
+    }
+
+    return {
+        badgeText: `失败 ${httpStatus}`,
+        headerSuffix: `HTTP ${httpStatus}`,
+        diagNote: '',
+        upstreamCode: null,
+        isStreamBreak,
+    };
+}
+
+/**
  * 生成适合详情栏与列表展示的精简耗时摘要。
  * @param {any} rec
  * @returns {string}
@@ -691,11 +769,14 @@ export function summarizeSessionRecords(records) {
 export function buildDiagnosticCardMarkdown(rec, compareResult = null) {
     if (!rec) return '';
     const m = computeTimingMetrics(rec);
+    const statusDetail = rec.status === 'error'
+        ? describeErrorStatus(rec).headerSuffix
+        : `HTTP ${rec.httpStatus ?? '-'}`;
     const lines = [
         `### 🩺 请求透视镜诊断卡片 (#${rec.id} · 已脱敏无正文)`,
         `- **来源归类**：${rec.categoryLabel || '探针/其他'} / ${rec.sourceLabel || '未知'} / ${rec.taskLabel || '请求'}`,
         `- **模型与通道**：\`${rec.model || '(未指定)'}\` · ${rec.stream ? '流式 SSE' : '非流式'} · ${rec.transport === 'local-reverse-proxy' ? '本地反代最终报文' : (rec.transport === 'direct-external' ? '浏览器直连' : '酒馆后端转发')}`,
-        `- **状态与结束**：${rec.status} (HTTP ${rec.httpStatus ?? '-'})${rec.finishReason ? ` · finish_reason: \`${rec.finishReason}\`` : ''}`,
+        `- **状态与结束**：${rec.status} (${statusDetail})${rec.finishReason ? ` · finish_reason: \`${rec.finishReason}\`` : ''}`,
     ];
 
     const timingParts = [`总耗时 ${formatDurationShort(m.durationMs)}`];

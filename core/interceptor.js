@@ -13,7 +13,7 @@
  */
 
 import { classifyRequest, matchAiEndpoint } from './classify.js';
-import { formatTimingBadge, hasVisibleMainOutput } from './analytics.js';
+import { describeErrorStatus, formatTimingBadge, hasVisibleMainOutput } from './analytics.js';
 import { createSseAccumulator, detectServerTransformHints, extractRequestInput, parseJsonResponse, splitInlineThinkBlocks } from './parser.js';
 import { extractRequestSecrets, redactText, redactUrl, sanitizeHeaders, sanitizePayload } from './redact.js';
 
@@ -315,6 +315,9 @@ export function createTrafficStore(initialOptions = {}) {
                     sseChunkCount: partial.chunkCount,
                 });
             }
+            const readErrPrefix = (sseAcc || rec.stream)
+                ? (/premature close/i.test(errMsg) ? '流式连接中断 (上游提前断流)' : '流式连接中断')
+                : '响应读取中断';
             updateRecord(rec, {
                 ...partialPatch,
                 status: completedBeforeAbort ? 'success' : (isAbort ? 'aborted' : 'error'),
@@ -323,7 +326,7 @@ export function createTrafficStore(initialOptions = {}) {
                 responseContentType: contentType,
                 finishedAt,
                 durationMs: finishedAt - rec.startedAt,
-                errorMessage: completedBeforeAbort ? '' : redactText(isAbort ? errMsg : `旁路读取响应异常: ${errMsg}`, requestSecrets),
+                errorMessage: completedBeforeAbort ? '' : redactText(isAbort ? errMsg : `${readErrPrefix}: ${errMsg}`, requestSecrets),
             });
         }
     }
@@ -594,8 +597,9 @@ export function createTrafficStore(initialOptions = {}) {
                     : `输入 ${r.usage.promptTokens ?? r.usage.totalTokens ?? '?'} Token`)
                 : `输入约 ${r.totalInputChars} 字符 / 输出 ${r.rawReply.length} 字符`;
             const timingExtra = formatTimingBadge(r);
+            const statusText = r.status === 'error' ? describeErrorStatus(r).headerSuffix : (r.httpStatus ?? '-');
             lines.push(`## #${r.id} [${r.categoryLabel || '其他'} · ${r.sourceLabel} · ${r.taskLabel}] ${r.model || '(未指定模型)'}`);
-            lines.push(`- 时间：${new Date(r.startedAt).toLocaleTimeString()} | 耗时：${(r.durationMs / 1000).toFixed(2)}s${timingExtra ? ` (${timingExtra})` : ''} | 状态：${r.status} (${r.httpStatus ?? '-'})`);
+            lines.push(`- 时间：${new Date(r.startedAt).toLocaleTimeString()} | 耗时：${(r.durationMs / 1000).toFixed(2)}s${timingExtra ? ` (${timingExtra})` : ''} | 状态：${r.status} (${statusText})`);
             lines.push(`- 通道：${r.transport} | 流式：${r.stream ? '是' : '否'} | 地址：\`${r.url}\``);
             lines.push(`- 规模：${u}`);
             if (r.serverTransformHints?.length) {

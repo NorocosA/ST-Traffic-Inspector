@@ -318,6 +318,31 @@ export function normalizeUsage(raw) {
 }
 
 /**
+ * 将上游/后端 JSON 或 SSE 事件中的 error 字段归一化为带真实错误码（如 [503 UNAVAILABLE] / [429]）的可读字符串。
+ * @param {unknown} errField
+ * @returns {string}
+ */
+function formatStructuredError(errField) {
+    if (!errField) return '';
+    if (typeof errField === 'string') return errField;
+    if (typeof errField !== 'object') return String(errField);
+    const errObj = /** @type {Record<string, any>} */ (errField);
+    const code = errObj.code;
+    const status = typeof errObj.status === 'string' && errObj.status.trim() ? errObj.status.trim() : '';
+    const msg = typeof errObj.message === 'string' && errObj.message.trim()
+        ? errObj.message.trim()
+        : JSON.stringify(errObj);
+    const tagParts = [];
+    if (code !== undefined && code !== null && code !== '' && !String(msg).includes(String(code))) {
+        tagParts.push(String(code));
+    }
+    if (status && !String(msg).includes(status) && String(code ?? '') !== status) {
+        tagParts.push(status);
+    }
+    return tagParts.length ? `[${tagParts.join(' ')}] ${msg}` : msg;
+}
+
+/**
  * 解析非流式 JSON 响应。
  * @param {any} data
  * @param {{ ok?: boolean }} [options]
@@ -339,15 +364,7 @@ export function parseJsonResponse(data, options = {}) {
     }
 
     if (data.error) {
-        if (typeof data.error === 'string') {
-            result.errorMessage = data.error;
-        } else {
-            const code = data.error.code;
-            const msg = data.error.message || JSON.stringify(data.error);
-            result.errorMessage = code !== undefined && code !== null && code !== '' && !String(msg).includes(String(code))
-                ? `[${code}] ${msg}`
-                : msg;
-        }
+        result.errorMessage = formatStructuredError(data.error);
     } else {
         const hasNormalOutput = Boolean(
             (Array.isArray(data.choices) && data.choices.length > 0) ||
@@ -426,7 +443,7 @@ export function parseJsonResponse(data, options = {}) {
         return result;
     }
 
-    // 3. Gemini Native (candidates)
+    // 3. Gemini / Vertex Native (candidates / promptFeedback 拦截)
     if (Array.isArray(data.candidates) && data.candidates.length > 0) {
         const cand = data.candidates[0];
         result.finishReason = String(cand?.finishReason || '');
@@ -452,6 +469,13 @@ export function parseJsonResponse(data, options = {}) {
             result.rawText = textParts.join('');
             result.reasoning = thinkParts.join('\n');
         }
+        if (!result.errorMessage && !result.rawText && result.toolCalls.length === 0 && data.promptFeedback?.blockReason) {
+            result.errorMessage = `[BLOCKED] ${data.promptFeedback.blockReason}`;
+        }
+        return result;
+    }
+    if (!result.errorMessage && data.promptFeedback?.blockReason) {
+        result.errorMessage = `[BLOCKED] ${data.promptFeedback.blockReason}`;
         return result;
     }
 
@@ -590,12 +614,12 @@ export function createSseAccumulator() {
         }
 
         if (json?.error) {
-            errorMessage = typeof json.error === 'string'
-                ? json.error
-                : json.error.message || JSON.stringify(json.error);
+            errorMessage = formatStructuredError(json.error);
         } else if (typeof json?.id === 'string' && json.id.startsWith('tauritavern-error-')) {
             const ttErr = json?.choices?.[0]?.delta?.content ?? json?.choices?.[0]?.message?.content;
             errorMessage = typeof ttErr === 'string' && ttErr.trim() ? ttErr.trim() : 'TauriTavern 上游流式生成失败';
+        } else if (!text && json?.promptFeedback?.blockReason) {
+            errorMessage = `[BLOCKED] ${json.promptFeedback.blockReason}`;
         }
 
         const u = normalizeUsage(json?.usage ?? json?.usageMetadata ?? json?.message?.usage ?? json?.response?.usage);

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { buildDiagnosticCardMarkdown, describeErrorStatus } from '../core/analytics.js';
 import { classifyRequest, matchAiEndpoint } from '../core/classify.js';
 import { createTrafficStore } from '../core/interceptor.js';
 import { createSseAccumulator, extractRequestInput, parseJsonResponse } from '../core/parser.js';
@@ -285,4 +286,75 @@ test('独立本地反代二进制流零损透传不乱码，且支持 HTTP 499 �
     } finally {
         await srv.stop();
     }
+});
+
+test('Vertex / SSE HTTP 200 开流后断流、流内携带错误码与安全拦截不再误显示为「失败 200」', async () => {
+    // 1. SSE 流内带 code: 503 + status: UNAVAILABLE
+    const sse = createSseAccumulator();
+    sse.pushText('data: {"error":{"code":503,"status":"UNAVAILABLE","message":"Vertex model overloaded"}}\n\n');
+    const sseFinal = sse.finish();
+    assert.equal(sseFinal.errorMessage, '[503 UNAVAILABLE] Vertex model overloaded');
+
+    const info503 = describeErrorStatus({
+        status: 'error',
+        httpStatus: 200,
+        stream: true,
+        errorMessage: sseFinal.errorMessage,
+    });
+    assert.equal(info503.badgeText, '失败 503');
+    assert.equal(info503.headerSuffix, '上游 503 · 外层 HTTP 200');
+
+    // 2. HTTP 200 开流后 Premature close（典型 Vertex/反代长思考断流）
+    const store = createTrafficStore({ enabled: true });
+    const mockHost = {
+        fetch: async () => {
+            const stream = new ReadableStream({
+                start(controller) {
+                    controller.enqueue(new TextEncoder().encode(': keep-alive\n\n'));
+                    setTimeout(() => controller.error(new Error('Premature close')), 15);
+                },
+            });
+            return new Response(stream, {
+                status: 200,
+                headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+            });
+        },
+    };
+    store.install(mockHost);
+    const resp = await mockHost.fetch('/api/backends/chat-completions/generate', {
+        method: 'POST',
+        body: JSON.stringify({ model: 'gemini-4-argon', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    await resp.text().catch(() => {});
+    await new Promise(r => setTimeout(r, 50));
+
+    const rec = store.getRecords()[0];
+    assert.equal(rec.status, 'error');
+    assert.equal(rec.httpStatus, 200);
+    assert.match(rec.errorMessage, /流式连接中断 \(上游提前断流\): Error: Premature close/);
+    assert.ok(!rec.errorMessage.includes('旁路读取响应异常'));
+
+    const dropInfo = describeErrorStatus(rec);
+    assert.equal(dropInfo.badgeText, '断流');
+    assert.equal(dropInfo.headerSuffix, 'HTTP 200 开流后中断');
+
+    const helpCard = buildDiagnosticCardMarkdown(rec);
+    assert.match(helpCard, /HTTP 200 开流后中断/);
+    assert.ok(!helpCard.includes('(HTTP 200)'));
+
+    // 3. Vertex / Gemini HTTP 200 promptFeedback.blockReason 拦截
+    const blocked = parseJsonResponse({ promptFeedback: { blockReason: 'PROHIBITED_CONTENT' } }, { ok: true });
+    assert.equal(blocked.errorMessage, '[BLOCKED] PROHIBITED_CONTENT');
+    const blockedInfo = describeErrorStatus({
+        status: 'error',
+        httpStatus: 200,
+        stream: false,
+        errorMessage: blocked.errorMessage,
+    });
+    assert.equal(blockedInfo.badgeText, '响应报错');
+    assert.equal(blockedInfo.headerSuffix, 'HTTP 200 · 响应体内报错');
+
+    // 4. 真实 HTTP 429 保持「失败 429」
+    const info429 = describeErrorStatus({ status: 'error', httpStatus: 429, stream: true, errorMessage: 'Rate limit' });
+    assert.equal(info429.badgeText, '失败 429');
 });

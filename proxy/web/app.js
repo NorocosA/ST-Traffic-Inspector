@@ -8,6 +8,7 @@ import {
     compareRequestInputs,
     computeLineDiff,
     computeTimingMetrics,
+    describeErrorStatus,
     findDefaultCompareTarget,
     formatCharsShort,
     formatDurationShort,
@@ -296,13 +297,14 @@ function renderList() {
 
     listEl.innerHTML = items.map(r => {
         const active = r.id === state.selectedId ? 'active' : '';
+        const errInfo = r.status === 'error' ? describeErrorStatus(r) : null;
         const st = r.status === 'pending'
             ? '<span class="status st-pending">进行中…</span>'
             : r.status === 'success'
                 ? '<span class="status st-ok">成功</span>'
                 : r.status === 'aborted'
                     ? '<span class="status st-abort">已中止</span>'
-                    : `<span class="status st-err">失败 ${r.httpStatus || ''}</span>`;
+                    : `<span class="status st-err" title="${escapeHtml(errInfo.headerSuffix)}">${escapeHtml(errInfo.badgeText)}</span>`;
         const tm = computeTimingMetrics(r);
         const outChars = (r.rawReply || '').length + getToolCallsCharCount(r.toolCalls);
         const usageStr = r.usage
@@ -335,9 +337,10 @@ function renderList() {
 function renderReplyTab(r) {
     const blocks = [];
     if (r.errorMessage) {
+        const errInfo = describeErrorStatus(r);
         blocks.push(`
             <div class="card card-error">
-                <div class="card-head"><strong>上游报错原文 (HTTP ${r.httpStatus ?? '-'})</strong><button class="btn-mini" data-copy-field="error">复制</button></div>
+                <div class="card-head"><strong>上游报错原文 (${escapeHtml(errInfo.headerSuffix)})</strong><button class="btn-mini" data-copy-field="error">复制</button></div>
                 <pre class="pre">${escapeHtml(r.errorMessage)}</pre>
             </div>
         `);
@@ -610,7 +613,7 @@ function renderDiagTab(r) {
                 <div><span>客户端识别：</span><strong>${escapeHtml(r.clientHint || '未知')}</strong></div>
                 <div><span>路由方式：</span><strong>${r.routeMode === 'dynamic' ? '动态前缀 (/proxy/...)' : '默认上游转发'}</strong></div>
                 <div><span>真实目标上游：</span><code>${escapeHtml(r.url)}</code></div>
-                <div><span>HTTP 状态：</span><strong>${r.httpStatus ?? '-'} ${escapeHtml(r.httpStatusText)}</strong></div>
+                <div><span>HTTP 状态：</span><strong>${r.httpStatus ?? '-'} ${escapeHtml(r.httpStatusText)}${r.status === 'error' ? escapeHtml(describeErrorStatus(r).diagNote) : ''}</strong></div>
                 <div><span>流式时间轴：</span><strong>${escapeHtml(timingRow)}</strong></div>
                 ${cacheRow ? `<div><span>缓存统计：</span><strong class="cache-ok">${escapeHtml(cacheRow)}</strong></div>` : ''}
                 <div><span>Token 统计：</span><strong>${r.usage ? escapeHtml(JSON.stringify(r.usage)) : '上游未返回 usage 字段'}</strong></div>

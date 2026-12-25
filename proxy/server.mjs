@@ -14,7 +14,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { classifyRequest } from '../core/classify.js';
-import { formatTimingBadge, hasVisibleMainOutput } from '../core/analytics.js';
+import { describeErrorStatus, formatTimingBadge, hasVisibleMainOutput } from '../core/analytics.js';
 import { createSseAccumulator, extractRequestInput, parseJsonResponse, splitInlineThinkBlocks } from '../core/parser.js';
 import { extractRequestSecrets, redactText, redactUrl, sanitizeHeaders, sanitizePayload } from '../core/redact.js';
 import { classifyProxyTarget, resolveUpstreamUrl } from './router.mjs';
@@ -111,8 +111,9 @@ function buildExportMarkdown(records) {
                 : `输入 ${r.usage.promptTokens ?? r.usage.totalTokens ?? '?'} Token`)
             : `输入约 ${r.totalInputChars} 字符 / 输出 ${(r.rawReply || '').length} 字符`;
         const timingExtra = formatTimingBadge(r);
+        const statusText = r.status === 'error' ? describeErrorStatus(r).headerSuffix : (r.httpStatus ?? '-');
         lines.push(`## #${r.id} [${r.categoryLabel || '其他'} · ${r.sourceLabel} · ${r.taskLabel}] ${r.model || '(未指定模型)'}`);
-        lines.push(`- 时间：${new Date(r.startedAt).toLocaleTimeString()} | 耗时：${(r.durationMs / 1000).toFixed(2)}s${timingExtra ? ` (${timingExtra})` : ''} | 状态：${r.status} (${r.httpStatus ?? '-'})`);
+        lines.push(`- 时间：${new Date(r.startedAt).toLocaleTimeString()} | 耗时：${(r.durationMs / 1000).toFixed(2)}s${timingExtra ? ` (${timingExtra})` : ''} | 状态：${r.status} (${statusText})`);
         lines.push(`- 真实上游：\`${r.url}\` | 流式：${r.stream ? '是' : '否'} | 路由模式：${r.routeMode}`);
         lines.push(`- 规模：${u}`);
         if (r.errorMessage) lines.push('', '### 上游报错原文', '```text', r.errorMessage, '```');
