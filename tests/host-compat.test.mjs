@@ -358,3 +358,37 @@ test('Vertex / SSE HTTP 200 开流后断流、流内携带错误码与安全拦�
     const info429 = describeErrorStatus({ status: 'error', httpStatus: 429, stream: true, errorMessage: 'Rate limit' });
     assert.equal(info429.badgeText, '失败 429');
 });
+
+test('红鸟工具箱 (SillyTavern-RedBird-Tools) 双层 window.fetch 透明包装穿透不误抢来源', () => {
+    const quietThroughRbt = classifyRequest({
+        url: '/api/backends/chat-completions/generate',
+        kind: 'chat',
+        transport: 'tavern-backend',
+        payload: { stream: false, messages: [{ role: 'user', content: 'quiet task' }] },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:376:27)',
+            'at window.fetch (http://127.0.0.1:8000/scripts/extensions/third-party/JS-Slash-Runner/dist/index.js:74:145292)',
+            'at GB.window.fetch (http://127.0.0.1:8000/scripts/extensions/third-party/SillyTavern-RedBird-Tools/dist/index.js:28:4155)',
+            'at window.fetch (http://127.0.0.1:8000/scripts/extensions/third-party/SillyTavern-RedBird-Tools/dist/index.js:20:24122)',
+        ],
+    });
+    assert.equal(quietThroughRbt.sourceLabel, '主对话');
+    assert.equal(quietThroughRbt.taskLabel, '对话 / 静默生成');
+    assert.equal(quietThroughRbt.categoryId, 'chat');
+
+    const otherPluginThroughRbt = classifyRequest({
+        url: 'https://api.example.com/v1/chat/completions',
+        kind: 'chat',
+        transport: 'direct-external',
+        payload: { stream: false, messages: [{ role: 'user', content: 'summarize chapter' }] },
+        init: {},
+        stack: [
+            'at wrappedFetch (http://127.0.0.1:8000/scripts/extensions/third-party/ST-Traffic-Inspector/core/interceptor.js:376:27)',
+            'at GB.window.fetch (http://127.0.0.1:8000/scripts/extensions/third-party/redbird-tools/dist/index.js:28:4155)',
+            'at runSummary (http://127.0.0.1:8000/scripts/extensions/third-party/fish-memory/index.js:120:15)',
+        ],
+    });
+    assert.equal(otherPluginThroughRbt.sourceLabel, '鱼忆');
+    assert.equal(otherPluginThroughRbt.categoryId, 'memory');
+});

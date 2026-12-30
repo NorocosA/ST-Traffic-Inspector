@@ -307,7 +307,9 @@ function resolveOriginatorFromStack(stack) {
 
     const WRAPPER_ONLY = new Set(['st-traffic-inspector', 'js-slash-runner']);
     const isTransparentWrapperExt = (lowerName) =>
-        WRAPPER_ONLY.has(lowerName) || /^(?:st-|sillytavern-)?spreset(?:[-_].*)?$/i.test(lowerName);
+        WRAPPER_ONLY.has(lowerName) ||
+        /^(?:st-|sillytavern-)?spreset(?:[-_].*)?$/i.test(lowerName) ||
+        /^(?:st-|sillytavern-)?redbird(?:[-_].*)?$/i.test(lowerName);
     let deepestThirdParty = '';
     let knownTier2Key = '';
     let thirdPartyStackHint = '';

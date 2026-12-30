@@ -50,7 +50,7 @@
 
 | 业务大类 | 核心职责 | Tier 1 高优已适配（15 个） | Tier 2 社区热门已适配（14 个） |
 | :--- | :--- | :--- | :--- |
-| **主对话** | 角色扮演正文生成（含流式/非流式/工具回复） | 酒馆原生主对话（兼容 **双马尾** / **TRANS-AM** / **Meowssiah** / **Ny-Gemini** / **泉此方** 等主流预设，穿透 `SPreset` / `JS-Slash-Runner` 不误归） | — |
+| **主对话** | 角色扮演正文生成（含流式/非流式/工具回复） | 酒馆原生主对话（兼容 **双马尾** / **TRANS-AM** / **Meowssiah** / **Ny-Gemini** / **泉此方** 等主流预设，穿透 `SPreset` / `JS-Slash-Runner` / **红鸟工具箱** 不误归） | — |
 | **记忆 / 数据库** | 长期记忆、摘要压缩、表格、世界书百科、防全知图谱 | **龙血数据库 (`shujuku`)**、**柏宝书 (`ST-BaiBai-Book`)**、**记忆表格 (`st-memory-enhancement`)**、**Horae 时光记忆**（及小白X/构画/Amily2/狐神抚记忆子任务） | **鱼忆 (`fish-memory`)**、**LoreCodex (`st-tree-lore`)**、**千千结 (`ST-MyriadKnots`)**、**哈罗记忆库 (`st-epistemic-graph-rag`)**、**世界引擎·知情边界 (`world-engine`)**、**ST-WikiCore**、**ChronoWeave** |
 | **剧情 / 变量** | 剧情推进、小剧场、导演、小手机、MVU 变量更新 | **小白X (`LittleWhiteBox`)**、**故事神谕 (`story-oracle`)**、**构画 (`ST-SevenDaysCal`)**、**Amily2号助手**、**狐神抚**、**MVU 变量更新 (`MagVarUpdate`)**（及龙血数据库剧情推进） | **柚月手机 (`yuzuki-phone`)**、**iPhonie (`ST-iPhonie`)**、**初月导演 (`random-event-director`)**（及世界引擎暗线推演） |
 | **改写 / 润色** | 段落精修、去 AI 味、审校盲审、前置清洗/去清水化 | **柏宝砚 (`ST-BaiBai-Inkwell`)**、**墨韵校样 (`Auto-Rewrite-Studio`)**、**卢克之光 (`subApi`)**、**故事神谕-校正** | L2 通用润色/杀八股插件自动归类 |
