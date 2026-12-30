@@ -1,15 +1,32 @@
 /**
- * ST-Traffic-Inspector v1.3.0 共享分析引擎（零外部依赖，扩展端与独立代理端共用）
+ * ST-Traffic-Inspector v1.4.0 共享分析引擎（零外部依赖，扩展端、独立代理端与离线查看器共用）
  *
- * 包含四大能力：
+ * 包含核心能力：
  * 1. Prompt Cache 前缀 Diff 与缓存失效定位（compareRequestInputs / computeLineDiff）
- * 2. 流式性能指标：TTFT 首字延迟、首正文延迟、思考耗时、吐字速度、缓存命中率（computeTimingMetrics）
- * 3. 会话调用开销汇总（summarizeSessionRecords）
- * 4. 防剧透脱敏求助卡片生成（buildDiagnosticCardMarkdown）
+ * 2. 缓存断点归因点名（analyzeCacheBreakAttribution：世界书变动 / 改写脚本 / 滑窗裁切 / 动态时间与状态宏）
+ * 3. 纯本地规则自动体检预警条（diagnoseRecord）
+ * 4. 流式性能指标：TTFT 首字延迟、首正文延迟、思考耗时、吐字速度、缓存命中率（computeTimingMetrics）
+ * 5. 会话调用开销汇总（summarizeSessionRecords）
+ * 6. 防剧透脱敏求助卡片生成（buildDiagnosticCardMarkdown）
  */
 
 const INLINE_THINK_CLOSED_RE = /<(?:think|thinking|thought|think_nya|think_fox~?|lk_cot|fix_think)\b[^>]*>[\s\S]*?<\/(?:think|thinking|thought|think_nya|think_fox~?|lk_cot|fix_think)\s*>/gi;
 const INLINE_THINK_OPEN_RE = /^<(?:think|thinking|thought|think_nya|think_fox~?|lk_cot|fix_think)\b[^>]*>/i;
+
+/**
+ * 轻量 FNV-1a 32-bit 字符串哈希，用于无正文复制的上下文拼装指纹比对。
+ * @param {string} str
+ * @returns {string}
+ */
+export function hashStringFnv1a(str) {
+    const s = String(str ?? '');
+    let h = 0x811c9dc5;
+    for (let i = 0; i < s.length; i++) {
+        h ^= s.charCodeAt(i);
+        h = Math.imul(h, 0x01000193);
+    }
+    return (h >>> 0).toString(16).padStart(8, '0');
+}
 
 /**
  * 判断流式增量快照是否已输出非思考可见正文或工具调用（用于区分首字 TTFT 与首正文延迟）。
@@ -760,18 +777,411 @@ export function summarizeSessionRecords(records) {
     };
 }
 
+function extractToolNameSet(tools) {
+    const names = [];
+    if (!Array.isArray(tools)) return names;
+    for (const t of tools) {
+        const name = String(t?.function?.name || t?.name || '').trim();
+        if (name) names.push(name);
+    }
+    return names;
+}
+
+function makeWiKey(entry) {
+    if (!entry || typeof entry !== 'object') return '';
+    return `${entry.world || ''}::${entry.uid ?? ''}::${entry.comment || entry.key || ''}`;
+}
+
+function formatWiLabel(entry) {
+    const title = String(entry?.comment || entry?.key || `#${entry?.uid ?? '?'}`).trim();
+    return entry?.world ? `《${title}》(${entry.world})` : `《${title}》`;
+}
+
+/**
+ * 分析 Prompt Cache 前缀断点的疑似破坏源（结合只读世界书/拼装快照与报文结构特征）。
+ * 在反代模式或离线回放无快照时，仍可依靠滑窗错位检测、工具名称 Diff 与动态时间/状态/转义特征精准归因。
+ * @param {any} baseRec
+ * @param {any} currRec
+ * @param {ReturnType<typeof compareRequestInputs> | null} [compareResult]
+ * @returns {{ hasAttribution: boolean, primaryCause: any | null, causes: Array<{ kind: string, confidence: 'high' | 'medium' | 'low', title: string, detail: string }> }}
+ */
+export function analyzeCacheBreakAttribution(baseRec, currRec, compareResult = null) {
+    const empty = { hasAttribution: false, primaryCause: null, causes: [] };
+    if (!baseRec || !currRec) return empty;
+    const cmp = compareResult || compareRequestInputs(baseRec, currRec);
+    if (!cmp) return empty;
+    if (cmp.verdict?.code === 'identical' || cmp.verdict?.code === 'cache_friendly' || cmp.verdict?.code === 'model_changed') {
+        return empty;
+    }
+
+    const causes = [];
+
+    // 1. tools 定义变动点名具体增减工具
+    if (cmp.toolsChanged) {
+        const baseNames = new Set(extractToolNameSet(baseRec.tools));
+        const currNames = new Set(extractToolNameSet(currRec.tools));
+        const added = [...currNames].filter(n => !baseNames.has(n));
+        const removed = [...baseNames].filter(n => !currNames.has(n));
+        const parts = [];
+        if (added.length) parts.push(`新增 ${added.slice(0, 4).join('、')}${added.length > 4 ? ` 等 ${added.length} 个` : ''}`);
+        if (removed.length) parts.push(`移除 ${removed.slice(0, 4).join('、')}${removed.length > 4 ? ` 等 ${removed.length} 个` : ''}`);
+        if (parts.length === 0) parts.push('工具参数 Schema 或描述文本发生变化');
+        causes.push({
+            kind: 'tools_changed',
+            confidence: 'high',
+            title: '工具定义 (tools) 发生变化',
+            detail: `${parts.join('；')}。tools 位于上下文最前方，变化会令整段缓存重建。`,
+        });
+    }
+
+    const fd = cmp.firstDiff;
+    const baseMsgs = Array.isArray(baseRec.messages) ? baseRec.messages : [];
+    const currMsgs = Array.isArray(currRec.messages) ? currRec.messages : [];
+
+    if (fd) {
+        const idx = fd.index;
+        const baseMsg = baseMsgs[idx] || null;
+        const currMsg = currMsgs[idx] || null;
+        const baseContent = String(baseMsg?.content || '');
+        const currContent = String(currMsg?.content || '');
+
+        // 2. 上下文滑动窗口裁切 / 前置插入错位检测（极常见于大卡触顶 max_context）
+        if (fd.kind === 'modified' || fd.kind === 'role_changed') {
+            let shiftedFrom = -1;
+            for (let shift = 1; shift <= 4; shift++) {
+                if (baseMsgs[idx + shift] && messagesEqual(baseMsgs[idx + shift], currMsg)) {
+                    shiftedFrom = shift;
+                    break;
+                }
+            }
+            if (shiftedFrom > 0) {
+                causes.push({
+                    kind: 'context_shift',
+                    confidence: 'high',
+                    title: `上下文窗口滑动裁切（前移了 ${shiftedFrom} 条消息）`,
+                    detail: `基准请求第 #${idx + shiftedFrom} 条消息完整出现在当前第 #${idx} 条位置，说明最旧的 ${shiftedFrom} 条历史记录被上下文上限（max_context）滑出或手动删除，导致其后整段缓存前缀错位失效。`,
+                });
+            } else {
+                let insertedShift = -1;
+                for (let shift = 1; shift <= 4; shift++) {
+                    if (currMsgs[idx + shift] && messagesEqual(baseMsg, currMsgs[idx + shift])) {
+                        insertedShift = shift;
+                        break;
+                    }
+                }
+                if (insertedShift > 0) {
+                    causes.push({
+                        kind: 'prefix_insert',
+                        confidence: 'high',
+                        title: `在 #${idx} 位置前置插入了 ${insertedShift} 条新消息块`,
+                        detail: `基准第 #${idx} 条消息被整体后推至当前第 #${idx + insertedShift} 条（常见于新激活的世界书、记忆插件注入块或系统提示插入），导致插入点之后的历史前缀全部错位。`,
+                    });
+                }
+            }
+        }
+
+        // 3. 发包前拼装快照对比：精准区分「ST 内部变动」vs「防路由/改写插件发包前改写」
+        const basePre = Array.isArray(baseRec.contextSnapshot?.promptReadyDigests) ? baseRec.contextSnapshot.promptReadyDigests : null;
+        const currPre = Array.isArray(currRec.contextSnapshot?.promptReadyDigests) ? currRec.contextSnapshot.promptReadyDigests : null;
+        if (basePre && currPre && idx < basePre.length && idx < currPre.length) {
+            let prePrefixSame = true;
+            for (let i = 0; i <= idx; i++) {
+                if (basePre[i]?.role !== currPre[i]?.role || basePre[i]?.hash !== currPre[i]?.hash) {
+                    prePrefixSame = false;
+                    break;
+                }
+            }
+            if (prePrefixSame) {
+                causes.push({
+                    kind: 'post_rewrite',
+                    confidence: 'high',
+                    title: '发包前脚本 / 防路由插件改写了前缀',
+                    detail: `SillyTavern 拼装完成时（CHAT_COMPLETION_PROMPT_READY）前 ${idx + 1} 条消息 100% 一致，但最终发出的网络报文在 #${idx} 处出现差异，说明是防路由转义、随机塞垃圾、正则或扩展 fetch 拦截层改动了前缀。`,
+                });
+            }
+        }
+
+        // 4. 世界书条目变动点名（基于只读旁听的 WORLD_INFO_ACTIVATED 快照）
+        const baseWi = Array.isArray(baseRec.contextSnapshot?.worldInfoEntries) ? baseRec.contextSnapshot.worldInfoEntries : [];
+        const currWi = Array.isArray(currRec.contextSnapshot?.worldInfoEntries) ? currRec.contextSnapshot.worldInfoEntries : [];
+        if (baseWi.length > 0 || currWi.length > 0) {
+            const baseWiMap = new Map(baseWi.map(e => [makeWiKey(e), e]));
+            const currWiMap = new Map(currWi.map(e => [makeWiKey(e), e]));
+            const addedWi = currWi.filter(e => !baseWiMap.has(makeWiKey(e)));
+            const removedWi = baseWi.filter(e => !currWiMap.has(makeWiKey(e)));
+
+            const directHits = [];
+            const indirectChanges = [];
+            const checkHit = (entry, actionLabel, contentToCheck) => {
+                const head = String(entry?.head || '').trim().slice(0, 60);
+                const probe = head.length >= 12 ? head.slice(0, 32) : '';
+                const matched = Boolean(probe && contentToCheck.includes(probe));
+                const desc = `${actionLabel} ${formatWiLabel(entry)}`;
+                if (matched) directHits.push(desc);
+                else indirectChanges.push(desc);
+            };
+            for (const e of addedWi) checkHit(e, '新激活', currContent);
+            for (const e of removedWi) checkHit(e, '取消激活', baseContent);
+
+            if (directHits.length > 0) {
+                causes.push({
+                    kind: 'world_info',
+                    confidence: 'high',
+                    title: `世界书条目变动直接命中第 #${idx} 条断点`,
+                    detail: `${directHits.slice(0, 4).join('、')}${directHits.length > 4 ? ` 等 ${directHits.length} 条` : ''}。建议将高频跳动的世界书条目移至上下文尾部（深度注入）或固定常驻以保护前缀缓存。`,
+                });
+            } else if (indirectChanges.length > 0) {
+                causes.push({
+                    kind: 'world_info',
+                    confidence: 'medium',
+                    title: '本轮激活的世界书条目集合发生变化',
+                    detail: `${indirectChanges.slice(0, 4).join('、')}${indirectChanges.length > 4 ? ` 等 ${indirectChanges.length} 条` : ''}。若这些条目位于系统前缀区，会导致后续缓存失效。`,
+                });
+            }
+        }
+
+        // 5. 差异行文本特征扫描（动态时间/日期宏、随机/防路由字符、状态栏变量变动）
+        if (fd.kind === 'modified' && baseContent !== currContent) {
+            const ld = computeLineDiff(baseContent, currContent, { maxMiddleLines: 80, contextLines: 0 });
+            const delLines = ld.hunks.filter(h => h.type === 'del').map(h => h.text).slice(0, 20);
+            const addLines = ld.hunks.filter(h => h.type === 'add').map(h => h.text).slice(0, 20);
+            const changedBlock = `${delLines.join('\n')}\n${addLines.join('\n')}`;
+
+            const timeRe = /\b\d{4}[-/年]\d{1,2}[-/月]\d{1,2}\b|\b\d{1,2}:\d{2}(?::\d{2})?\b|\b(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|星期[一二三四五六日天]|周[一二三四五六日天])\b|\b1[678]\d{8,11}\b/i;
+            if (delLines.some(l => timeRe.test(l)) && addLines.some(l => timeRe.test(l))) {
+                causes.push({
+                    kind: 'dynamic_time',
+                    confidence: 'high',
+                    title: '前缀包含动态时间 / 日期宏（如 {{time}} / {{date}}）',
+                    detail: `第 #${idx} 条差异行中存在随每轮变化的时间或日期字段。把时间宏从系统提示前部移至最新用户消息附近，可大幅提高 Prompt Cache 命中率。`,
+                });
+            }
+
+            const obfuscationRe = /[\u3105-\u312F\u200B-\u200F\uFEFF]|session[_\s-]?id|nonce|PG_CACHE_CTRL/i;
+            if (obfuscationRe.test(changedBlock) && !causes.some(c => c.kind === 'post_rewrite')) {
+                causes.push({
+                    kind: 'obfuscation_noise',
+                    confidence: 'medium',
+                    title: '检测到防路由转义 / 注音 / 随机扰动字符变化',
+                    detail: `第 #${idx} 条差异行包含注音/零宽字符或会话随机标记，若随机种子每轮刷新会破坏前缀缓存（可检查防路由脚本的「缓存优先」选项）。`,
+                });
+            }
+
+            const varBlockRe = /<(?:status|state|variables?|var|mvu|memory|summary|table|stat|update_variable)\b|【[^】]{1,12}(?:状态|变量|时间|好感|记忆|摘要)[^】]{0,12}】|^\s*["']?(?:turn|round|step|hp|mp|mood|affection|好感度|回合|楼层)["']?\s*[:：=]/im;
+            if (varBlockRe.test(changedBlock)) {
+                causes.push({
+                    kind: 'dynamic_state_block',
+                    confidence: 'medium',
+                    title: '前缀中嵌入了每轮更新的动态变量 / 状态栏 / 记忆块',
+                    detail: `第 #${idx} 条差异行命中状态栏、变量或记忆注入特征。将每轮变动的注入块放在靠近对话末尾（较小深度）可避免每次连带冲掉整段历史缓存。`,
+                });
+            }
+
+            const uuidOrRandRe = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b|\{\{\s*(?:random|roll|pick)\b/i;
+            if (uuidOrRandRe.test(changedBlock)) {
+                causes.push({
+                    kind: 'random_macro',
+                    confidence: 'medium',
+                    title: '前缀包含随机宏或 UUID 标识',
+                    detail: `第 #${idx} 条差异行检测到 UUID 或随机宏变化，导致每次发包前缀字节不一致。`,
+                });
+            }
+        }
+    }
+
+    const rank = { high: 0, medium: 1, low: 2 };
+    causes.sort((a, b) => (rank[a.confidence] ?? 9) - (rank[b.confidence] ?? 9));
+    return {
+        hasAttribution: causes.length > 0,
+        primaryCause: causes[0] || null,
+        causes: causes.slice(0, 4),
+    };
+}
+
+/**
+ * 纯本地静态规则自动体检：一眼标出空正文/截断/断流/安全拦截/高频偷跑/连续破缓存/假流式等疑难杂症。
+ * @param {any} rec
+ * @param {Array<any>} [allRecords]
+ * @param {ReturnType<typeof compareRequestInputs> | null} [compareResult]
+ * @param {ReturnType<typeof analyzeCacheBreakAttribution> | null} [attribution]
+ * @returns {Array<{ id: string, level: 'danger' | 'warn' | 'info', title: string, detail: string }>}
+ */
+export function diagnoseRecord(rec, allRecords = [], compareResult = null, attribution = null) {
+    if (!rec || typeof rec !== 'object') return [];
+    const hints = [];
+
+    if (rec.status === 'dry-run' || rec.dryRun) {
+        hints.push({
+            id: 'dry_run_preview',
+            level: 'info',
+            title: '网络层干跑预览（0 Token 消耗）',
+            detail: '本请求已在发往上游前被请求透视镜拦截，展示的是经过预设、世界书与所有改写/防路由脚本处理后的最终完整报文。',
+        });
+    }
+
+    const finish = String(rec.finishReason || '').trim();
+    const rawReply = String(rec.rawReply || '').trim();
+    const reasoning = String(rec.reasoning || '').trim();
+    const hasToolCalls = Array.isArray(rec.toolCalls) && rec.toolCalls.length > 0;
+    const isLengthStop = /^(length|max_tokens|max_output_tokens)$/i.test(finish);
+    const isSafetyStop = /^(safety|recitation|prohibited_content|blocklist|spii|content_filter|refusal)$/i.test(finish) ||
+        /(?:promptFeedback\.blockReason|PROHIBITED_CONTENT|SAFETY|内容拦截|安全拦截)/i.test(String(rec.errorMessage || ''));
+
+    // 1. 思考吃满 max_tokens 导致空正文（高频真凶）
+    if (isLengthStop && !rawReply && !hasToolCalls && (reasoning.length >= 60 || Number(rec.usage?.reasoningTokens) > 0)) {
+        const rTok = Number(rec.usage?.reasoningTokens);
+        const maxTok = rec.requestParams?.max_tokens ?? rec.requestParams?.max_completion_tokens ?? rec.requestParams?.maxOutputTokens;
+        hints.push({
+            id: 'thinking_exhausted_budget',
+            level: 'danger',
+            title: '思考过程耗尽输出配额，导致正文为空',
+            detail: `finish_reason 为 ${finish}，但输出全部被思考内容占满（思考 ${formatCharsShort(reasoning.length)}${rTok > 0 ? ` / ${rTok} tok` : ''}${maxTok ? `，当前上限 ${maxTok}` : ''}）。建议调高最大回复长度（max_tokens）或降低思考预算等级。`,
+        });
+    } else if (isLengthStop) {
+        hints.push({
+            id: 'output_truncated_length',
+            level: 'warn',
+            title: `回复触及长度上限被截断 (${finish})`,
+            detail: '模型尚未自然收尾即到达 max_tokens 上限，若结尾不完整可适当提高最大回复 Token 数。',
+        });
+    }
+
+    // 2. 内容安全拦截
+    if (isSafetyStop) {
+        hints.push({
+            id: 'safety_blocked',
+            level: 'danger',
+            title: '触发上游安全审查 / 内容拦截',
+            detail: `结束标记或报错显示上游拒绝输出（${finish || 'BlockReason'}），并非酒馆前端故障。可尝试调整破甲/转义策略或检查上下文敏感段落。`,
+        });
+    }
+
+    // 3. 报错与断流精准人话定性
+    if (rec.status === 'error') {
+        const errInfo = describeErrorStatus(rec);
+        if (errInfo.isStreamBreak) {
+            const longWaitHint = (rec.durationMs || 0) >= 30000
+                ? `本次在开流后持续 ${formatDurationShort(rec.durationMs)} 中断，高度疑似中转站超时、梯子 NAT 空闲断链或长思考无心跳被掐断。`
+                : '服务端返回 HTTP 200 开流后传输中途意外断开，建议检查上游节点稳定性或重试。';
+            hints.push({
+                id: 'stream_drop_after_open',
+                level: 'danger',
+                title: 'HTTP 200 开流后连接中断（上游提前断流）',
+                detail: longWaitHint,
+            });
+        } else if (errInfo.upstreamCode === 429) {
+            hints.push({
+                id: 'rate_limit_429',
+                level: 'danger',
+                title: '触发上游限流 / 并发超限 (429)',
+                detail: '上游渠道返回 429，建议稍后重试、检查后台是否有其他插件同时并发发包，或更换渠道线路。',
+            });
+        } else if (errInfo.upstreamCode && errInfo.upstreamCode >= 500) {
+            hints.push({
+                id: 'upstream_5xx',
+                level: 'danger',
+                title: `上游服务异常 (${errInfo.headerSuffix})`,
+                detail: '错误来自上游模型网关或中转站过载/宕机，通常与本地预设配置无关。',
+            });
+        } else if (Number(rec.httpStatus) >= 200 && Number(rec.httpStatus) < 300) {
+            hints.push({
+                id: 'http200_in_body_error',
+                level: 'danger',
+                title: '外层 HTTP 200，但响应体/流内返回报错',
+                detail: '渠道以 HTTP 200 建连后在正文或 SSE 事件里吐出了错误对象（常见于 Vertex / 聚合中转），请查看上方报错原文。',
+            });
+        }
+    }
+
+    // 4. 短时间高频连续发包 / 疑似插件偷跑或循环重试
+    if (Array.isArray(allRecords) && allRecords.length >= 3 && Number.isFinite(rec.startedAt)) {
+        const WINDOW_MS = 30_000;
+        const sameSourceBurst = allRecords.filter(x =>
+            x &&
+            Number.isFinite(x.startedAt) &&
+            Math.abs(x.startedAt - rec.startedAt) <= WINDOW_MS &&
+            (x.sourceLabel || '') === (rec.sourceLabel || '') &&
+            x.status !== 'dry-run',
+        );
+        if (sameSourceBurst.length >= 3) {
+            hints.push({
+                id: 'burst_requests',
+                level: 'warn',
+                title: `30 秒内「${rec.sourceLabel || '同来源'}」连续发包 ${sameSourceBurst.length} 次`,
+                detail: '短时间出现多条同源请求，常见于脚本自动重试、探针轮询、或多插件联动触发，建议核查列表确认是否存在重复扣费。',
+            });
+        }
+    }
+
+    // 5. 缓存前缀大幅失效 / 连续失效提示
+    if (compareResult && compareResult.verdict?.code !== 'model_changed' && compareResult.verdict?.code !== 'identical' && compareResult.verdict?.code !== 'cache_friendly') {
+        if (compareResult.effectiveCacheRatio < 30) {
+            const baseRec = Array.isArray(allRecords) ? allRecords.find(x => x && x.id === compareResult.baseId) : null;
+            const prevBase = baseRec ? findDefaultCompareTarget(allRecords, baseRec) : null;
+            const prevCmp = (baseRec && prevBase) ? compareRequestInputs(prevBase, baseRec) : null;
+            const isRepeated = Boolean(prevCmp && prevCmp.verdict?.code !== 'model_changed' && prevCmp.effectiveCacheRatio < 30);
+            const causeSuffix = attribution?.primaryCause ? ` 疑似元凶：${attribution.primaryCause.title}。` : ' 切到「缓存对比」标签可查看精确断点行。';
+            hints.push({
+                id: isRepeated ? 'repeated_cache_bust' : 'low_cache_prefix',
+                level: 'warn',
+                title: isRepeated
+                    ? `连续多轮前缀缓存大面积失效（本次仅 ${compareResult.effectiveCacheRatio}% 一致）`
+                    : `本次前缀缓存一致度偏低（${compareResult.effectiveCacheRatio}%）`,
+                detail: `与 #${compareResult.baseId} 相比早期前缀已被改动，Prompt Cache 难以命中。${causeSuffix}`,
+            });
+        }
+    }
+
+    // 6. 疑似假流式 / 极长静默等待
+    const tm = computeTimingMetrics(rec);
+    if (rec.stream && rec.status === 'success' && tm.durationMs >= 20_000) {
+        const waitRatio = tm.ttftMs !== null ? (tm.ttftMs / tm.durationMs) : 1;
+        const looksFakeStream = (rec.sseChunkCount > 0 && rec.sseChunkCount <= 3 && tm.outChars >= 200) || waitRatio >= 0.88;
+        if (looksFakeStream) {
+            hints.push({
+                id: 'slow_ttft_or_fake_stream',
+                level: 'info',
+                title: `疑似假流式或极长静默等待（首字 ${tm.ttftMs !== null ? formatDurationShort(tm.ttftMs) : formatDurationShort(tm.durationMs)} / 总 ${formatDurationShort(tm.durationMs)}）`,
+                detail: `流式通道大部分时间处于静默等待${rec.sseChunkCount ? `（仅收到 ${rec.sseChunkCount} 个 SSE 事件）` : ''}，易受代理/中转空闲超时影响。`,
+            });
+        }
+    }
+
+    // 7. 单条消息体量占比极端提醒（仅超大上下文时提示）
+    if (Array.isArray(rec.messages) && rec.messages.length >= 2 && (rec.totalInputChars || 0) >= 20_000) {
+        const heaviest = rec.messages.reduce((best, m) => ((m?.chars || 0) > (best?.chars || 0) ? m : best), null);
+        if (heaviest && heaviest.chars / rec.totalInputChars >= 0.88) {
+            const pct = Math.round((heaviest.chars / rec.totalInputChars) * 100);
+            hints.push({
+                id: 'heavy_single_message',
+                level: 'info',
+                title: `单条消息 #${heaviest.index} [${heaviest.role}] 占全部输入的 ${pct}%`,
+                detail: `该条消息高达 ${formatCharsShort(heaviest.chars)}（常见于大世界书合并块、系统总提示或整包转义脚本），如触发缓存失效或超限可优先排查此条。`,
+            });
+        }
+    }
+
+    const levelRank = { danger: 0, warn: 1, info: 2 };
+    hints.sort((a, b) => (levelRank[a.level] ?? 9) - (levelRank[b.level] ?? 9));
+    return hints.slice(0, 4);
+}
+
 /**
  * 生成可安全贴进 Discord 论坛求助的「防剧透精简诊断卡」（零聊天正文、零密钥）。
  * @param {any} rec
  * @param {ReturnType<typeof compareRequestInputs> | null} [compareResult]
+ * @param {ReturnType<typeof analyzeCacheBreakAttribution> | null} [attribution]
+ * @param {Array<{ level: string, title: string }> | null} [diagHints]
  * @returns {string}
  */
-export function buildDiagnosticCardMarkdown(rec, compareResult = null) {
+export function buildDiagnosticCardMarkdown(rec, compareResult = null, attribution = null, diagHints = null) {
     if (!rec) return '';
     const m = computeTimingMetrics(rec);
-    const statusDetail = rec.status === 'error'
-        ? describeErrorStatus(rec).headerSuffix
-        : `HTTP ${rec.httpStatus ?? '-'}`;
+    const statusDetail = rec.status === 'dry-run'
+        ? '干跑预览 (未发往上游)'
+        : rec.status === 'error'
+            ? describeErrorStatus(rec).headerSuffix
+            : `HTTP ${rec.httpStatus ?? '-'}`;
     const lines = [
         `### 🩺 请求透视镜诊断卡片 (#${rec.id} · 已脱敏无正文)`,
         `- **来源归类**：${rec.categoryLabel || '探针/其他'} / ${rec.sourceLabel || '未知'} / ${rec.taskLabel || '请求'}`,
@@ -806,7 +1216,13 @@ export function buildDiagnosticCardMarkdown(rec, compareResult = null) {
     }
 
     if (compareResult) {
-        lines.push(`- **缓存前缀对比（vs #${compareResult.baseId}）**：${compareResult.verdict.title}（有效前缀一致度 ${compareResult.effectiveCacheRatio}%）`);
+        const causeNote = attribution?.primaryCause ? ` · 疑似元凶：${attribution.primaryCause.title}` : '';
+        lines.push(`- **缓存前缀对比（vs #${compareResult.baseId}）**：${compareResult.verdict.title}（有效前缀一致度 ${compareResult.effectiveCacheRatio}%${causeNote}）`);
+    }
+
+    const alerts = (Array.isArray(diagHints) ? diagHints : []).filter(h => h && (h.level === 'danger' || h.level === 'warn')).slice(0, 2);
+    if (alerts.length > 0) {
+        lines.push(`- **自动体检提示**：${alerts.map(a => a.title).join('；')}`);
     }
 
     if (rec.serverTransformHints?.length) {

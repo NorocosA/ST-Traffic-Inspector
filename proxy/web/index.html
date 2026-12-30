@@ -19,13 +19,18 @@
             </div>
             <div class="top-actions">
                 <button type="button" class="btn" id="btn-toggle-stats" title="按大类/插件汇总本轮调用次数与开销">📊 统计</button>
+                <button type="button" class="btn" id="btn-toggle-rules" title="配置自定义归类规则（按插件名/域名/关键词归入 7 大类）">🏷️ 规则</button>
+                <button type="button" class="btn" id="btn-import-json" title="导入他人或历史导出的脱敏 JSON / JSONL 文件离线回放">📂 导入</button>
                 <button type="button" class="btn btn-accent" id="btn-setup">接入指南 / 配置</button>
                 <button type="button" class="btn" id="btn-toggle-capture">暂停录制</button>
                 <button type="button" class="btn" id="btn-export-md">导出 MD</button>
                 <button type="button" class="btn" id="btn-export-json">导出 JSON</button>
                 <button type="button" class="btn btn-danger" id="btn-clear">清空</button>
+                <input type="file" id="import-file-input" accept=".json,.jsonl,application/json" style="display:none;" />
             </div>
         </header>
+
+        <section id="replay-banner" class="replay-banner hidden"></section>
 
         <section id="setup-drawer" class="setup-drawer hidden">
             <div class="setup-grid">
@@ -82,6 +87,7 @@
             </div>
             <div class="source-bar hidden" id="source-bar"></div>
             <div class="stats-bar hidden" id="stats-bar"></div>
+            <div class="rules-bar hidden" id="rules-bar"></div>
         </section>
 
         <main class="main">

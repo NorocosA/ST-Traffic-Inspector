@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>请求透视镜 · 离线脱敏 JSON 查看器</title>
+    <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+    <div id="app" class="app" data-layout="wide" data-mobile-view="list">
+        <header class="topbar">
+            <div class="brand">
+                <div class="brand-title">
+                    <span class="live-dot offline-dot" title="纯前端本地解析，绝不上传任何数据"></span>
+                    <strong>请求透视镜 · 离线回放查看器</strong>
+                    <span class="wire-pill">100% 本地浏览器解析 · 零上传</span>
+                </div>
+                <div class="brand-sub" id="viewer-subtitle">拖入或选择 st-traffic-safe-*.json / .jsonl 文件，即可还原 7 大类筛选、缓存断点归因、自动体检与行级 Diff</div>
+            </div>
+            <div class="top-actions">
+                <button type="button" class="btn btn-accent" id="btn-open-file">📂 打开 JSON / JSONL</button>
+                <button type="button" class="btn" id="btn-paste-json">📋 粘贴 JSON</button>
+                <button type="button" class="btn" id="btn-toggle-stats">📊 统计</button>
+                <button type="button" class="btn" id="btn-toggle-rules">🏷️ 规则</button>
+                <button type="button" class="btn" id="btn-export-md">导出 MD</button>
+                <button type="button" class="btn" id="btn-export-json">导出 JSON</button>
+                <button type="button" class="btn btn-danger" id="btn-clear">清空</button>
+                <input type="file" id="viewer-file-input" accept=".json,.jsonl,application/json" style="display:none;" />
+            </div>
+        </header>
+
+        <section id="file-proto-warn" class="replay-banner replay-error hidden">
+            <div class="replay-info">
+                <strong>⚠️ 检测到 file:// 协议直接打开</strong>
+                <span>现代浏览器出于 CORS 安全策略会拦截 <code>file://</code> 加载 ES 模块。请改用 GitHub Pages 在线离线页、酒馆扩展面板右上角「📂 导入」，或启动反代后访问 <code>/viewer/</code>。</span>
+            </div>
+        </section>
+
+        <section id="replay-banner" class="replay-banner hidden"></section>
+
+        <section id="paste-drawer" class="paste-drawer hidden">
+            <div class="paste-head">
+                <strong>粘贴脱敏 JSON 或 JSONL 文本（纯本地解析，不经任何服务器）</strong>
+                <div class="card-actions">
+                    <button type="button" class="btn-mini btn-active" id="btn-parse-paste">解析并查看</button>
+                    <button type="button" class="btn-mini" id="btn-close-paste">关闭</button>
+                </div>
+            </div>
+            <textarea id="paste-textarea" class="paste-textarea" placeholder="在此粘贴 st-traffic-safe-*.json 内容或单条/多行 JSONL 记录..."></textarea>
+        </section>
+
+        <section class="toolbar" id="toolbar">
+            <div class="toolbar-main">
+                <div class="filters" id="cat-filters">
+                    <button type="button" class="chip active" data-filter="all">全部<span class="chip-count hidden"></span></button>
+                    <button type="button" class="chip" data-filter="chat">主对话<span class="chip-count hidden"></span></button>
+                    <button type="button" class="chip" data-filter="memory">记忆/数据库<span class="chip-count hidden"></span></button>
+                    <button type="button" class="chip" data-filter="plot">剧情/变量<span class="chip-count hidden"></span></button>
+                    <button type="button" class="chip" data-filter="rewrite">改写/润色<span class="chip-count hidden"></span></button>
+                    <button type="button" class="chip" data-filter="media">生图/语音<span class="chip-count hidden"></span></button>
+                    <button type="button" class="chip" data-filter="vector">向量/重排<span class="chip-count hidden"></span></button>
+                    <button type="button" class="chip" data-filter="probe">探针/其他<span class="chip-count hidden"></span></button>
+                    <button type="button" class="chip" data-filter="error">仅报错<span class="chip-count hidden"></span></button>
+                </div>
+                <input type="search" id="list-search" class="input search" placeholder="筛选模型 / 大类 / 来源 / 上游域名 / 关键词..." />
+            </div>
+            <div class="source-bar hidden" id="source-bar"></div>
+            <div class="stats-bar hidden" id="stats-bar"></div>
+            <div class="rules-bar hidden" id="rules-bar"></div>
+        </section>
+
+        <main class="main">
+            <aside class="sidebar">
+                <div id="record-list" class="record-list"></div>
+            </aside>
+            <section id="detail-pane" class="detail">
+                <div class="dropzone" id="welcome-dropzone">
+                    <div class="dropzone-icon">📂</div>
+                    <h2>拖入脱敏流量文件即可离线排错</h2>
+                    <p>支持 SillyTavern 请求透视镜导出的 <code>st-traffic-safe-*.json</code>、反代导出的 <code>stti-proxy-safe-*.json</code> 以及 <code>proxy/logs/traffic_*.jsonl</code>（兼容 v1.0 ~ v1.4 全历史版本）。</p>
+                    <p class="dropzone-safe">🔒 所有解析、缓存对比、断点归因与自动体检 100% 在你的浏览器本地内存完成，绝不上传任何网络数据。</p>
+                    <div class="dropzone-actions">
+                        <button type="button" class="btn btn-accent" data-action="open-file">选择本地文件</button>
+                        <button type="button" class="btn" data-action="open-paste">粘贴 JSON 文本</button>
+                        <button type="button" class="btn" data-action="load-demo">✨ 载入内置演示样本</button>
+                    </div>
+                </div>
+            </section>
+        </main>
+    </div>
+
+    <script>
+        if (location.protocol === 'file:') {
+            document.getElementById('file-proto-warn')?.classList.remove('hidden');
+        }
+    </script>
+    <script type="module" src="./app.js"></script>
+</body>
+</html>

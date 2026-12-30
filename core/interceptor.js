@@ -16,8 +16,10 @@ import { classifyRequest, matchAiEndpoint } from './classify.js';
 import { describeErrorStatus, formatTimingBadge, hasVisibleMainOutput } from './analytics.js';
 import { createSseAccumulator, detectServerTransformHints, extractRequestInput, parseJsonResponse, splitInlineThinkBlocks } from './parser.js';
 import { extractRequestSecrets, redactText, redactUrl, sanitizeHeaders, sanitizePayload } from './redact.js';
+import { applyCustomRulesToRecord, normalizeCustomRules } from './rules.js';
 
 export const INSPECTOR_MARKER = Symbol.for('norocos.st-traffic-inspector.fetch-wrapper');
+export const DRY_RUN_ABORT_MARKER = Symbol.for('norocos.st-traffic-inspector.dry-run-abort');
 
 /**
  * 捕获更完整的 JS 调用栈（临时放宽 V8 默认 10 帧限制，避免多层插件包装 fetch 时把 openai.js / script.js 截断）。
@@ -72,11 +74,22 @@ async function readRequestBodyText(input, init) {
  * @param {{
  *   maxRecords?: number,
  *   enabled?: boolean,
+ *   customRules?: Array<any>,
+ *   getContextSnapshot?: () => ({ worldInfoEntries?: Array<any>, promptReadyDigests?: Array<any> } | null),
+ *   onDryRunCaptured?: (rec: any) => void,
  * }} [initialOptions]
  */
 export function createTrafficStore(initialOptions = {}) {
     let enabled = initialOptions.enabled ?? true;
     let maxRecords = initialOptions.maxRecords ?? 50;
+    let dryRunArmed = false;
+    let customRules = normalizeCustomRules(initialOptions.customRules || []);
+    const getContextSnapshot = typeof initialOptions.getContextSnapshot === 'function'
+        ? initialOptions.getContextSnapshot
+        : null;
+    const onDryRunCaptured = typeof initialOptions.onDryRunCaptured === 'function'
+        ? initialOptions.onDryRunCaptured
+        : null;
     let seq = 0;
     let activeCaptureDepth = 0;
 
@@ -350,6 +363,17 @@ export function createTrafficStore(initialOptions = {}) {
         const sourceHint = typeof installOpts?.sourceHint === 'string' ? installOpts.sourceHint : '';
         let disposed = false;
 
+        // SillyTavern 的 Generate().onError 释放发送锁后会 rethrow AbortError；
+        // 定向拦截仅带本插件私有 Symbol 的干跑中止错误，避免 DevTools 控制台留下多余未捕获红字。
+        const onDryRunUnhandledRejection = (ev) => {
+            if (ev?.reason && ev.reason[DRY_RUN_ABORT_MARKER]) {
+                ev.preventDefault?.();
+            }
+        };
+        if (typeof targetHost.addEventListener === 'function') {
+            targetHost.addEventListener('unhandledrejection', onDryRunUnhandledRejection);
+        }
+
         const wrappedFetch = function (input, init) {
             const receiver = this || targetHost;
             if (disposed || !enabled || activeCaptureDepth > 0) {
@@ -383,22 +407,36 @@ export function createTrafficStore(initialOptions = {}) {
 
             // 在透传前克隆 body 读取任务（绝不修改原 input/init）
             const bodyReadPromise = readRequestBodyText(input, init);
+            const shouldDryRun = dryRunArmed && (matched.kind === 'chat' || matched.kind === 'text');
+            if (shouldDryRun) {
+                dryRunArmed = false;
+            }
+
+            let contextSnapshot = null;
+            if (getContextSnapshot && matched.transport === 'tavern-backend' && (matched.kind === 'chat' || matched.kind === 'text')) {
+                try {
+                    contextSnapshot = getContextSnapshot() || null;
+                } catch {
+                    contextSnapshot = null;
+                }
+            }
 
             const rec = {
                 id: ++seq,
                 startedAt,
                 finishedAt: null,
                 durationMs: 0,
-                status: 'pending',
+                status: shouldDryRun ? 'dry-run' : 'pending',
+                dryRun: shouldDryRun,
                 httpStatus: null,
-                httpStatusText: '',
+                httpStatusText: shouldDryRun ? 'Dry-Run Blocked (0 Token)' : '',
                 method,
                 url: redactUrl(rawUrl, requestSecretSet),
                 transport: matched.transport,
                 kind: matched.kind,
                 sourceId: 'main',
                 sourceLabel: '识别中',
-                taskLabel: '请求中',
+                taskLabel: shouldDryRun ? '干跑预览中' : '请求中',
                 categoryId: 'probe',
                 categoryLabel: '探针/其他',
                 badgeClass: 'stti-badge-main',
@@ -427,11 +465,12 @@ export function createTrafficStore(initialOptions = {}) {
                 ttftMs: null,
                 firstContentMs: null,
                 callerStack: stack,
+                contextSnapshot,
             };
 
             addRecord(rec);
 
-            bodyReadPromise.then((bodyText) => {
+            const finalizeRequestBody = bodyReadPromise.then((bodyText) => {
                 if (!bodyText) return;
                 let parsed = null;
                 try {
@@ -447,7 +486,7 @@ export function createTrafficStore(initialOptions = {}) {
                 const sanitized = parsed ? sanitizePayload(parsed, { secrets: requestSecretSet }) : null;
                 const info = extractRequestInput(sanitized);
                 const serverTransformHints = detectServerTransformHints(sanitized, matched.transport);
-                const cls = classifyRequest({
+                const baseCls = classifyRequest({
                     url: rawUrl,
                     kind: matched.kind,
                     transport: matched.transport,
@@ -456,8 +495,32 @@ export function createTrafficStore(initialOptions = {}) {
                     stack,
                     sourceHint,
                 });
+                const cls = customRules.length > 0
+                    ? classifyRequest({
+                        url: rawUrl,
+                        kind: matched.kind,
+                        transport: matched.transport,
+                        payload: sanitized,
+                        init,
+                        stack,
+                        sourceHint,
+                        customRules,
+                    })
+                    : baseCls;
+                const baseClassification = {
+                    sourceId: baseCls.sourceId,
+                    sourceLabel: baseCls.sourceLabel,
+                    taskLabel: baseCls.taskLabel,
+                    categoryId: baseCls.categoryId,
+                    categoryLabel: baseCls.categoryLabel,
+                    badgeClass: baseCls.badgeClass,
+                };
+                // 仅为主对话保留世界书/拼装快照，避免误挂到同期触发的后台记忆/静默插件请求上
+                const keepSnapshot = baseCls.sourceId === 'main' && baseCls.categoryId === 'chat' ? rec.contextSnapshot : null;
                 updateRecord(rec, {
                     ...cls,
+                    _baseClassification: baseClassification,
+                    contextSnapshot: keepSnapshot,
                     model: info.model,
                     stream: info.stream,
                     messages: info.messages,
@@ -470,6 +533,30 @@ export function createTrafficStore(initialOptions = {}) {
                     rawRequestBody: sanitized ?? redactText(bodyText, requestSecretSet),
                 });
             }).catch(() => {});
+
+            if (shouldDryRun) {
+                return finalizeRequestBody.then(() => {
+                    const finishedAt = Date.now();
+                    updateRecord(rec, {
+                        status: 'dry-run',
+                        dryRun: true,
+                        finishedAt,
+                        durationMs: Math.max(0, finishedAt - startedAt),
+                        rawResponsePreview: '[网络层干跑预览：已在发出上游请求前拦截中止，未产生任何网络发包与 Token 消耗]',
+                    });
+                    try { onDryRunCaptured?.(rec); } catch { /* ignore */ }
+                    const msg = 'ST-Traffic-Inspector 干跑预览已拦截（未发往上游，0 Token 消耗）';
+                    const abortErr = typeof DOMException !== 'undefined'
+                        ? new DOMException(msg, 'AbortError')
+                        : Object.assign(new Error(msg), { name: 'AbortError' });
+                    try {
+                        Object.defineProperty(abortErr, DRY_RUN_ABORT_MARKER, { value: true, enumerable: false });
+                    } catch {
+                        // 忽略不可扩展对象
+                    }
+                    throw abortErr;
+                });
+            }
 
             let fetchPromise;
             try {
@@ -525,6 +612,9 @@ export function createTrafficStore(initialOptions = {}) {
 
         return () => {
             disposed = true;
+            if (typeof targetHost.removeEventListener === 'function') {
+                targetHost.removeEventListener('unhandledrejection', onDryRunUnhandledRejection);
+            }
             if (targetHost.fetch === wrappedFetch) {
                 targetHost.fetch = originalFetch;
             }
@@ -544,6 +634,7 @@ export function createTrafficStore(initialOptions = {}) {
             ttftMs: r.ttftMs ?? undefined,
             firstContentMs: r.firstContentMs ?? undefined,
             status: r.status,
+            dryRun: r.dryRun || undefined,
             httpStatus: r.httpStatus,
             transport: r.transport,
             categoryId: r.categoryId,
@@ -560,6 +651,7 @@ export function createTrafficStore(initialOptions = {}) {
             customIncludeBody: r.customIncludeBody || undefined,
             customExcludeBody: r.customExcludeBody || undefined,
             serverTransformHints: r.serverTransformHints?.length ? r.serverTransformHints : undefined,
+            contextSnapshot: r.contextSnapshot || undefined,
             requestHeaders: r.requestHeaders,
             messages: r.messages,
             tools: r.tools,
@@ -597,7 +689,11 @@ export function createTrafficStore(initialOptions = {}) {
                     : `输入 ${r.usage.promptTokens ?? r.usage.totalTokens ?? '?'} Token`)
                 : `输入约 ${r.totalInputChars} 字符 / 输出 ${r.rawReply.length} 字符`;
             const timingExtra = formatTimingBadge(r);
-            const statusText = r.status === 'error' ? describeErrorStatus(r).headerSuffix : (r.httpStatus ?? '-');
+            const statusText = r.status === 'dry-run'
+                ? '干跑预览 (0 Token)'
+                : r.status === 'error'
+                    ? describeErrorStatus(r).headerSuffix
+                    : (r.httpStatus ?? '-');
             lines.push(`## #${r.id} [${r.categoryLabel || '其他'} · ${r.sourceLabel} · ${r.taskLabel}] ${r.model || '(未指定模型)'}`);
             lines.push(`- 时间：${new Date(r.startedAt).toLocaleTimeString()} | 耗时：${(r.durationMs / 1000).toFixed(2)}s${timingExtra ? ` (${timingExtra})` : ''} | 状态：${r.status} (${statusText})`);
             lines.push(`- 通道：${r.transport} | 流式：${r.stream ? '是' : '否'} | 地址：\`${r.url}\``);
@@ -637,6 +733,16 @@ export function createTrafficStore(initialOptions = {}) {
         subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
         isEnabled: () => enabled,
         setEnabled: (v) => { enabled = Boolean(v); notify(); },
+        isDryRunArmed: () => dryRunArmed,
+        setDryRunArmed: (v) => { dryRunArmed = Boolean(v); notify(); },
+        getCustomRules: () => customRules.map(r => ({ ...r })),
+        setCustomRules: (nextRules) => {
+            customRules = normalizeCustomRules(nextRules);
+            for (const rec of records) {
+                applyCustomRulesToRecord(rec, customRules);
+            }
+            notify();
+        },
         getMaxRecords: () => maxRecords,
         setMaxRecords: (n) => {
             const parsed = Number(n);

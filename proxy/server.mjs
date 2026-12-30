@@ -17,11 +17,15 @@ import { classifyRequest } from '../core/classify.js';
 import { describeErrorStatus, formatTimingBadge, hasVisibleMainOutput } from '../core/analytics.js';
 import { createSseAccumulator, extractRequestInput, parseJsonResponse, splitInlineThinkBlocks } from '../core/parser.js';
 import { extractRequestSecrets, redactText, redactUrl, sanitizeHeaders, sanitizePayload } from '../core/redact.js';
+import { applyCustomRulesToRecord, normalizeCustomRules } from '../core/rules.js';
 import { classifyProxyTarget, resolveUpstreamUrl } from './router.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const WEB_DIR = path.join(__dirname, 'web');
+const CORE_DIR = path.join(__dirname, '..', 'core');
+const VIEWER_DIR = path.join(__dirname, '..', 'viewer');
+const SHARED_CORE_WHITELIST = new Set(['analytics.js', 'render-shared.js', 'rules.js']);
 
 const HOP_BY_HOP_HEADERS = new Set([
     'connection',
@@ -154,6 +158,7 @@ export function createProxyServer(options = {}) {
         persist: options.persist ?? true,
         logsDir: options.logsDir ?? path.join(__dirname, 'logs'),
         token: options.token ?? '',
+        customRules: normalizeCustomRules(options.customRules || []),
     };
 
     const doFetch = options.upstreamFetch ?? globalThis.fetch;
@@ -269,9 +274,15 @@ export function createProxyServer(options = {}) {
             serveStaticFile(res, 'style.css', 'text/css; charset=utf-8');
             return;
         }
-        if (p === '/inspector/core/analytics.js') {
-            const analyticsPath = path.join(__dirname, '..', 'core', 'analytics.js');
-            if (!fs.existsSync(analyticsPath)) {
+        if (p.startsWith('/inspector/core/')) {
+            const filename = p.slice('/inspector/core/'.length);
+            if (!SHARED_CORE_WHITELIST.has(filename)) {
+                res.statusCode = 404;
+                res.end('Not Found');
+                return;
+            }
+            const coreFile = path.join(CORE_DIR, filename);
+            if (!fs.existsSync(coreFile)) {
                 res.statusCode = 404;
                 res.end('Not Found');
                 return;
@@ -279,7 +290,50 @@ export function createProxyServer(options = {}) {
             res.statusCode = 200;
             res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
             res.setHeader('Cache-Control', 'no-cache');
-            fs.createReadStream(analyticsPath).pipe(res);
+            fs.createReadStream(coreFile).pipe(res);
+            return;
+        }
+        if (p === '/viewer' || p === '/viewer/' || p.startsWith('/viewer/')) {
+            const rel = p === '/viewer' || p === '/viewer/' ? 'index.html' : p.slice('/viewer/'.length);
+            const viewerMap = {
+                'index.html': 'text/html; charset=utf-8',
+                'app.js': 'application/javascript; charset=utf-8',
+                'style.css': 'text/css; charset=utf-8',
+            };
+            if (!(rel in viewerMap)) {
+                res.statusCode = 404;
+                res.end('Not Found');
+                return;
+            }
+            const viewerFile = path.join(VIEWER_DIR, rel);
+            if (!fs.existsSync(viewerFile)) {
+                res.statusCode = 404;
+                res.end('Not Found');
+                return;
+            }
+            res.statusCode = 200;
+            res.setHeader('Content-Type', viewerMap[rel]);
+            res.setHeader('Cache-Control', 'no-cache');
+            fs.createReadStream(viewerFile).pipe(res);
+            return;
+        }
+        if (p.startsWith('/core/')) {
+            const filename = p.slice('/core/'.length);
+            if (!SHARED_CORE_WHITELIST.has(filename)) {
+                res.statusCode = 404;
+                res.end('Not Found');
+                return;
+            }
+            const coreFile = path.join(CORE_DIR, filename);
+            if (!fs.existsSync(coreFile)) {
+                res.statusCode = 404;
+                res.end('Not Found');
+                return;
+            }
+            res.statusCode = 200;
+            res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache');
+            fs.createReadStream(coreFile).pipe(res);
             return;
         }
         if (p === '/favicon.ico' || p === '/inspector/favicon.ico') {
@@ -305,6 +359,7 @@ export function createProxyServer(options = {}) {
                     enabled: config.enabled,
                     persist: config.persist,
                     tokenProtected: Boolean(config.token),
+                    customRules: config.customRules,
                 },
                 addresses: getDisplayAddresses(boundPort),
                 records,
@@ -329,11 +384,18 @@ export function createProxyServer(options = {}) {
                     config.maxRecords = Math.max(10, Math.min(500, Math.floor(Number(body.maxRecords))));
                     while (records.length > config.maxRecords) records.pop();
                 }
+                if (Array.isArray(body.customRules)) {
+                    config.customRules = normalizeCustomRules(body.customRules);
+                    for (const r of records) {
+                        applyCustomRulesToRecord(r, config.customRules);
+                    }
+                }
                 broadcast('config', {
                     defaultUpstream: config.defaultUpstream,
                     enabled: config.enabled,
                     persist: config.persist,
                     maxRecords: config.maxRecords,
+                    customRules: config.customRules,
                 });
                 sendJson(res, 200, { ok: true, config });
             } catch (err) {
@@ -441,6 +503,7 @@ export function createProxyServer(options = {}) {
                 payload: sanitizedBody,
                 init: {},
                 stack: [],
+                customRules: config.customRules,
             });
 
             // 反代视角下，补充客户端标识（User-Agent）便于区分 SillyTavern / Luker / TauriTavern / 手机端
@@ -751,7 +814,7 @@ export function createProxyServer(options = {}) {
 
         const urlObj = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
         const p = urlObj.pathname;
-        if (p === '/' || p === '/favicon.ico' || p === '/inspector' || p.startsWith('/inspector/')) {
+        if (p === '/' || p === '/favicon.ico' || p === '/inspector' || p.startsWith('/inspector/') || p === '/viewer' || p.startsWith('/viewer/') || p.startsWith('/core/')) {
             await handleInspectorRoute(req, res, urlObj);
             return;
         }

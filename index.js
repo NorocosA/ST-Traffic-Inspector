@@ -6,7 +6,10 @@
  * AlbusKen/shujuku (loading_order=200)、ST-BaiBai-Book、JS-Slash-Runner 零冲突。
  */
 
+import { hashStringFnv1a } from './core/analytics.js';
 import { createTrafficStore } from './core/interceptor.js';
+import { redactText } from './core/redact.js';
+import { CUSTOM_RULES_STORAGE_KEY, loadLocalCustomRules, normalizeCustomRules, saveLocalCustomRules } from './core/rules.js';
 import { createInspectorUI } from './ui/panel.js';
 
 const SETTINGS_KEY = 'st_traffic_inspector';
@@ -14,6 +17,7 @@ const DEFAULT_SETTINGS = {
     enabled: true,
     showFab: true,
     maxRecords: 50,
+    customRules: [],
 };
 
 function getSTContext() {
@@ -52,6 +56,7 @@ function isHostIframeFetchReady(win) {
 }
 
 function loadSettings() {
+    let localRules = loadLocalCustomRules(CUSTOM_RULES_STORAGE_KEY);
     try {
         const ctx = getSTContext();
         const extSettings = ctx?.extensionSettings;
@@ -59,18 +64,31 @@ function loadSettings() {
             if (!extSettings[SETTINGS_KEY] || typeof extSettings[SETTINGS_KEY] !== 'object') {
                 extSettings[SETTINGS_KEY] = { ...DEFAULT_SETTINGS };
             }
-            return { ...DEFAULT_SETTINGS, ...extSettings[SETTINGS_KEY] };
+            const merged = { ...DEFAULT_SETTINGS, ...extSettings[SETTINGS_KEY] };
+            const rules = Array.isArray(merged.customRules) && merged.customRules.length > 0
+                ? normalizeCustomRules(merged.customRules)
+                : localRules;
+            return { ...merged, customRules: rules };
         }
         const local = localStorage.getItem(SETTINGS_KEY);
-        if (local) return { ...DEFAULT_SETTINGS, ...JSON.parse(local) };
+        if (local) {
+            const merged = { ...DEFAULT_SETTINGS, ...JSON.parse(local) };
+            const rules = Array.isArray(merged.customRules) && merged.customRules.length > 0
+                ? normalizeCustomRules(merged.customRules)
+                : localRules;
+            return { ...merged, customRules: rules };
+        }
     } catch {
         // 忽略读取失败，回退默认配置
     }
-    return { ...DEFAULT_SETTINGS };
+    return { ...DEFAULT_SETTINGS, customRules: localRules };
 }
 
 function saveSettings(patch) {
     const current = { ...loadSettings(), ...patch };
+    if (patch && 'customRules' in patch) {
+        current.customRules = saveLocalCustomRules(patch.customRules, CUSTOM_RULES_STORAGE_KEY);
+    }
     try {
         const ctx = getSTContext();
         if (ctx?.extensionSettings) {
@@ -84,11 +102,114 @@ function saveSettings(patch) {
     return current;
 }
 
+// 0. 只读旁听 ST 原生世界书激活与拼装就绪事件，用于 Prompt Cache 断点归因（零侵入、绝不修改发送内容）
+const SNAPSHOT_TTL_MS = 20_000;
+const latestContextCache = {
+    wiAt: 0,
+    worldInfoEntries: [],
+    promptAt: 0,
+    promptReadyDigests: [],
+};
+
+function messageContentToPlainString(content) {
+    if (typeof content === 'string') return content;
+    if (Array.isArray(content)) {
+        return content.map(p => (typeof p === 'string' ? p : (typeof p?.text === 'string' ? p.text : ''))).join('\n');
+    }
+    return content ? JSON.stringify(content) : '';
+}
+
+function getFreshContextSnapshot() {
+    const now = Date.now();
+    const wiValid = latestContextCache.wiAt > 0 && (now - latestContextCache.wiAt <= SNAPSHOT_TTL_MS);
+    const promptValid = latestContextCache.promptAt > 0 && (now - latestContextCache.promptAt <= SNAPSHOT_TTL_MS);
+    if (!wiValid && !promptValid) return null;
+    const snap = {};
+    if (wiValid && latestContextCache.worldInfoEntries.length > 0) {
+        snap.worldInfoEntries = latestContextCache.worldInfoEntries.map(e => ({ ...e }));
+    }
+    if (promptValid && latestContextCache.promptReadyDigests.length > 0) {
+        snap.promptReadyDigests = latestContextCache.promptReadyDigests.map(d => ({ ...d }));
+    }
+    return (snap.worldInfoEntries || snap.promptReadyDigests) ? snap : null;
+}
+
+let contextListenersAttached = false;
+function attachContextSnapshotListeners() {
+    if (contextListenersAttached) return true;
+    try {
+        const ctx = getSTContext();
+        const eventSource = ctx?.eventSource;
+        const eventTypes = ctx?.event_types || ctx?.eventTypes;
+        if (!eventSource?.on || !eventTypes) return false;
+
+        const wiEvent = eventTypes.WORLD_INFO_ACTIVATED || 'world_info_activated';
+        const promptReadyEvent = eventTypes.CHAT_COMPLETION_PROMPT_READY || 'chat_completion_prompt_ready';
+
+        eventSource.on(wiEvent, (entries) => {
+            try {
+                if (!Array.isArray(entries)) return;
+                latestContextCache.wiAt = Date.now();
+                latestContextCache.worldInfoEntries = entries.slice(0, 80).map((e) => {
+                    const rawContent = typeof e?.content === 'string' ? e.content : '';
+                    const keyStr = Array.isArray(e?.key) ? e.key.slice(0, 4).join(', ') : String(e?.key || '');
+                    return {
+                        uid: e?.uid ?? '',
+                        world: String(e?.world || ''),
+                        comment: String(e?.comment || '').slice(0, 80),
+                        key: keyStr.slice(0, 80),
+                        head: redactText(rawContent.slice(0, 140)),
+                        len: rawContent.length,
+                    };
+                });
+            } catch {
+                // 忽略只读旁听异常，绝不影响宿主流程
+            }
+        });
+
+        eventSource.on(promptReadyEvent, (eventData) => {
+            try {
+                if (!eventData || eventData.dryRun || !Array.isArray(eventData.chat)) return;
+                latestContextCache.promptAt = Date.now();
+                latestContextCache.promptReadyDigests = eventData.chat.map((m) => {
+                    const str = messageContentToPlainString(m?.content);
+                    return {
+                        role: String(m?.role || ''),
+                        len: str.length,
+                        hash: hashStringFnv1a(str),
+                    };
+                });
+            } catch {
+                // 忽略只读旁听异常
+            }
+        });
+
+        contextListenersAttached = true;
+        return true;
+    } catch {
+        return false;
+    }
+}
+
 // 1. 立即安装旁路 fetch 拦截器（不在 DOMContentLoaded 之后，确保抢在 shujuku 等插件之前位于链底）
 const settings = loadSettings();
 const store = createTrafficStore({
     enabled: settings.enabled,
     maxRecords: settings.maxRecords,
+    customRules: settings.customRules,
+    getContextSnapshot: getFreshContextSnapshot,
+    onDryRunCaptured: (rec) => {
+        try {
+            globalThis.toastr?.info?.(
+                `已拦截发往上游前的最终报文（#${rec.id} · ${(rec.messages || []).length} 条消息 · 0 Token 消耗）`,
+                '请求透视镜 · 干跑预览成功',
+                { timeOut: 4000 },
+            );
+        } catch {
+            // 忽略无 toastr 环境
+        }
+        ui?.openRecord?.(rec.id, 'input');
+    },
 });
 store.install(window);
 
@@ -214,13 +335,19 @@ function startScriptIframeWatcher() {
 }
 startScriptIframeWatcher();
 
-// 暴露只读调试句柄，便于高级用户或脚本快速打开/导出
+// 暴露只读调试句柄，便于高级用户或脚本快速打开/导出/干跑
 globalThis.STTrafficInspector = {
     getRecords: () => store.getRecords(),
     exportJson: () => store.buildSafeExportJson(),
     exportMarkdown: () => store.buildSafeExportMarkdown(),
     clear: () => store.clear(),
     open: () => ui?.open(),
+    armDryRun: (v = true) => store.setDryRunArmed(v),
+    getCustomRules: () => store.getCustomRules(),
+    setCustomRules: (rules) => {
+        store.setCustomRules(rules);
+        saveSettings({ customRules: store.getCustomRules() });
+    },
 };
 
 let ui = null;
@@ -341,9 +468,17 @@ function injectSettingsPanel(openFn) {
 function mountUI() {
     if (ui) return;
     ensureTopWindowHostOrder();
+    if (!attachContextSnapshotListeners()) {
+        let snapAttempts = 0;
+        const snapTimer = setInterval(() => {
+            snapAttempts += 1;
+            if (attachContextSnapshotListeners() || snapAttempts >= 40) clearInterval(snapTimer);
+        }, 500);
+    }
     const latest = loadSettings();
     store.setEnabled(latest.enabled);
     store.setMaxRecords(latest.maxRecords);
+    store.setCustomRules(latest.customRules);
 
     ui = createInspectorUI(store, {
         showFab: latest.showFab,

@@ -12,6 +12,7 @@ import {
     identifyRegisteredExtDir,
     runRecognizers,
 } from './recognizers/index.js';
+import { matchCustomRule } from './rules.js';
 
 export { ACU_INTERNAL_FETCH_SYMBOL };
 
@@ -530,7 +531,7 @@ export function resolveCategory(cls, meta = {}) {
 }
 
 /**
- * 综合 init Symbol、调用栈、端点与提示词特征，自动识别请求来源、子任务与业务大类。
+ * 综合 init Symbol、调用栈、端点、提示词特征与用户自定义规则，自动识别请求来源、子任务与业务大类。
  * @param {{
  *   url: string,
  *   kind: string,
@@ -539,8 +540,9 @@ export function resolveCategory(cls, meta = {}) {
  *   init: any,
  *   stack: string[],
  *   sourceHint?: string,
+ *   customRules?: Array<any>,
  * }} ctx
- * @returns {{ sourceId: string, sourceLabel: string, taskLabel: string, badgeClass: string, categoryId: string, categoryLabel: string }}
+ * @returns {{ sourceId: string, sourceLabel: string, taskLabel: string, badgeClass: string, categoryId: string, categoryLabel: string, customRuleId?: string }}
  */
 export function classifyRequest(ctx) {
     const { sample, firstSystem, lastSystem, hasBaiBaiMainInjection } = samplePayloadText(ctx?.payload);
@@ -553,7 +555,32 @@ export function classifyRequest(ctx) {
         sample,
         firstSystem,
     });
-    return { ...base, ...cat };
+    const resolved = { ...base, ...cat };
+    if (Array.isArray(ctx?.customRules) && ctx.customRules.length > 0) {
+        const hit = matchCustomRule(ctx.customRules, {
+            url: ctx?.url,
+            thirdPartyExt: origin.thirdPartyExt,
+            stack: ctx?.stack,
+            sourceHint: ctx?.sourceHint,
+            sourceLabel: resolved.sourceLabel,
+            taskLabel: resolved.taskLabel,
+            model: ctx?.payload?.model || '',
+            sample,
+        });
+        if (hit) {
+            return {
+                ...resolved,
+                sourceId: hit.sourceId,
+                sourceLabel: hit.sourceLabel,
+                taskLabel: hit.taskLabel,
+                categoryId: hit.categoryId,
+                categoryLabel: hit.categoryLabel,
+                badgeClass: hit.badgeClass,
+                customRuleId: hit.ruleId,
+            };
+        }
+    }
+    return resolved;
 }
 
 function classifyRequestInner(ctx, precomputed) {

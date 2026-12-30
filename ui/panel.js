@@ -1,131 +1,41 @@
 /**
- * 请求透视镜可视化面板 UI（零外部依赖，兼容桌面端与移动端）。
+ * 请求透视镜可视化面板 UI（零外部依赖，兼容桌面端、分屏与移动端竖屏）。
+ * v1.4.0：复用 core/render-shared.js，支持离线 JSON 导入回放、缓存断点归因、自动体检条、网络层单次干跑与自定义归类规则。
  */
 
 import {
+    analyzeCacheBreakAttribution,
     buildDiagnosticCardMarkdown,
     compareRequestInputs,
-    computeLineDiff,
     computeTimingMetrics,
     describeErrorStatus,
+    diagnoseRecord,
     findDefaultCompareTarget,
-    formatCharsShort,
     formatDurationShort,
     formatTimingBadge,
     getToolCallsCharCount,
     summarizeSessionRecords,
 } from '../core/analytics.js';
-
-function escapeHtml(str) {
-    return String(str ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-}
-
-function formatTime(ts) {
-    if (!ts) return '--:--:--';
-    const d = new Date(ts);
-    const pad = n => String(n).padStart(2, '0');
-    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-}
-
-function formatDuration(ms) {
-    if (!Number.isFinite(ms) || ms <= 0) return '0.0s';
-    return `${(ms / 1000).toFixed(ms < 10000 ? 2 : 1)}s`;
-}
-
-function formatChars(n) {
-    if (!Number.isFinite(n)) return '0';
-    if (n >= 10000) return `${(n / 10000).toFixed(2)}万字`;
-    return `${n.toLocaleString()}字`;
-}
-
-function prettyMaybeJson(str) {
-    if (typeof str !== 'string') return JSON.stringify(str ?? '', null, 2);
-    const trimmed = str.trim();
-    if (!trimmed) return '';
-    if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
-        try {
-            return JSON.stringify(JSON.parse(trimmed), null, 2);
-        } catch {
-            return str;
-        }
-    }
-    return str;
-}
-
-/**
- * 若工具参数为含多行/长文本字段的 JSON 对象（如 soliumbra_reply 等工具回复预设），
- * 拆出可读文本字段（保留真实换行）以便直接阅读，不再只能看转义后的 \n。
- * @param {unknown} rawArgs
- * @returns {Array<{ key: string, value: string }> | null}
- */
-function extractReadableToolFields(rawArgs) {
-    let obj = null;
-    if (typeof rawArgs === 'string') {
-        const trimmed = rawArgs.trim();
-        if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
-        try {
-            obj = JSON.parse(trimmed);
-        } catch {
-            return null;
-        }
-    } else if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
-        obj = rawArgs;
-    }
-    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
-
-    const entries = Object.entries(obj).filter(([, v]) => typeof v === 'string' && v.length > 0);
-    const hasRichText = entries.some(([, v]) => v.includes('\n') || v.length >= 60);
-    if (!hasRichText) return null;
-
-    return Object.entries(obj).map(([k, v]) => ({
-        key: k,
-        value: typeof v === 'string' ? v : JSON.stringify(v, null, 2),
-    }));
-}
-
-async function copyText(text, btn) {
-    try {
-        await navigator.clipboard.writeText(text);
-        if (btn) {
-            const orig = btn.textContent;
-            btn.textContent = '已复制 ✓';
-            setTimeout(() => { btn.textContent = orig; }, 1200);
-        }
-    } catch {
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.setAttribute('readonly', '');
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        ta.setSelectionRange(0, text.length);
-        document.execCommand('copy');
-        ta.remove();
-        if (btn) {
-            const orig = btn.textContent;
-            btn.textContent = '已复制 ✓';
-            setTimeout(() => { btn.textContent = orig; }, 1200);
-        }
-    }
-}
-
-function downloadFile(filename, content, mime = 'text/plain;charset=utf-8') {
-    const blob = new Blob([content], { type: mime });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
+import {
+    buildSharedExportMarkdown,
+    copyTextWithFeedback,
+    downloadTextFile,
+    escapeHtml,
+    extractReadableToolFields,
+    formatChars,
+    formatDuration,
+    formatTime,
+    getRecordCategoryId,
+    parseImportedTrafficJson,
+    prettyMaybeJson,
+    renderCustomRulesBarHtml,
+    renderDiagnosticHintsHtml,
+    renderDiffTabSharedHtml,
+    renderStatsBarContentHtml,
+    renderStatusBadgeHtml,
+    renderToolCallsCardHtml,
+} from '../core/render-shared.js';
+import { applyCustomRulesToRecord } from '../core/rules.js';
 
 /**
  * 创建并挂载请求透视镜弹窗与悬浮按钮。
@@ -137,19 +47,27 @@ export function createInspectorUI(store, options = {}) {
     let selectedId = null;
     let activeTab = 'reply'; // 'reply' | 'input' | 'diff' | 'raw' | 'diag'
     let filterCategory = 'all'; // 'all' | 'chat' | 'memory' | 'plot' | 'rewrite' | 'media' | 'vector' | 'probe' | 'error'
-    let filterSourceLabel = 'all'; // 'all' 或具体插件 sourceLabel（动态活跃来源二级筛选）
+    let filterSourceLabel = 'all'; // 'all' 或具体插件 sourceLabel
     let searchQuery = '';
     let msgRoleFilter = 'all';
     let msgSearchQuery = '';
     let expandedMsgKeys = new Set();
     let expandAllMsgs = false;
     let showStatsBar = false;
+    let showRulesBar = false;
     let compareBaseByRec = new Map();
     let diffOnlyChanged = true;
     let expandedDiffKeys = new Set();
     let showFab = options.showFab ?? true;
     let layoutMode = 'wide'; // 'wide' | 'compact' | 'portrait'
-    let mobileView = 'list'; // 'list' | 'detail' (仅 portrait 单栏模式生效)
+    let mobileView = 'list'; // 'list' | 'detail'
+    /** @type {{ records: Array<any>, meta: any } | null} */
+    let replaySession = null;
+    let importFeedbackMsg = '';
+
+    function getActiveRecords() {
+        return replaySession ? replaySession.records : store.getRecords();
+    }
 
     // 1. 悬浮按钮（可拖拽）
     const fab = document.createElement('button');
@@ -160,10 +78,9 @@ export function createInspectorUI(store, options = {}) {
     if (!showFab) fab.classList.add('stti-hidden');
     document.body.appendChild(fab);
 
-    // 简易拖拽支持（统一用 right + top 锚定，免疫酒馆 <=1000px 下 html transform+height:0 导致的 bottom 漂移，并记忆拖拽位置）
     const FAB_POS_KEY = 'stti_fab_pos_v1';
     let fabRight = 18;
-    let fabBottomOffset = 218; // 略高于右下角常见桌宠/双马尾/初月导演骰子悬浮球，减少重叠
+    let fabBottomOffset = 218;
     try {
         const savedPos = JSON.parse(localStorage.getItem(FAB_POS_KEY) || 'null');
         if (savedPos && Number.isFinite(savedPos.right) && Number.isFinite(savedPos.bottom)) {
@@ -171,12 +88,10 @@ export function createInspectorUI(store, options = {}) {
             fabBottomOffset = savedPos.bottom;
         }
     } catch {
-        // 忽略本地存储读取异常
+        // 忽略本地存储异常
     }
 
     function getViewportOffsetTop() {
-        // 酒馆 html 带 transform: translateZ(0) 时，position: fixed 相对 html 框定位；
-        // 外层页面发生垂直滚动导致 html.top < 0 时需补偿 -htmlTop，防止弹窗顶部被顶出视口。
         const htmlTop = document.documentElement?.getBoundingClientRect?.().top || 0;
         return htmlTop < -0.5 ? Math.round(-htmlTop) : 0;
     }
@@ -227,7 +142,7 @@ export function createInspectorUI(store, options = {}) {
             try {
                 localStorage.setItem(FAB_POS_KEY, JSON.stringify({ right: Math.round(fabRight), bottom: Math.round(fabBottomOffset) }));
             } catch {
-                // 忽略本地存储写入异常
+                // ignore
             }
         } else {
             open();
@@ -243,17 +158,23 @@ export function createInspectorUI(store, options = {}) {
             <div class="stti-header">
                 <div class="stti-title-wrap">
                     <span class="stti-title">请求透视镜 · Traffic Inspector</span>
-                    <span class="stti-subtitle">完整输入 & 原始未美化回复（已自动脱敏 Key）</span>
+                    <span class="stti-subtitle">完整输入 & 原始未美化回复（已自动脱敏 Key · 支持拖入 JSON 回放）</span>
                 </div>
                 <div class="stti-header-actions">
+                    <button type="button" class="stti-btn" data-action="arm-dry-run" title="拦截下一次发送（在发往上游前中止，0 Token 消耗，可看改写/转义后的最终报文）">🧪 干跑一包</button>
                     <button type="button" class="stti-btn" data-action="toggle-stats" title="按大类/插件汇总本轮调用次数与开销">📊 统计</button>
+                    <button type="button" class="stti-btn" data-action="toggle-rules" title="配置自定义归类规则（按插件名/域名/关键词归入 7 大类）">🏷️ 规则</button>
+                    <button type="button" class="stti-btn" data-action="import-json" title="导入他人或历史导出的脱敏 JSON / JSONL 文件离线回放">📂 导入</button>
                     <button type="button" class="stti-btn" data-action="toggle-capture">暂停录制</button>
                     <button type="button" class="stti-btn" data-action="export-md" title="导出可读 Markdown 脱敏排查报告">导出 MD</button>
                     <button type="button" class="stti-btn" data-action="export-json" title="导出完整 JSON 脱敏数据">导出 JSON</button>
                     <button type="button" class="stti-btn stti-btn-danger" data-action="clear">清空</button>
                     <button type="button" class="stti-btn stti-btn-close" data-action="close" title="关闭 (ESC)">✕</button>
                 </div>
+                <input type="file" id="stti-import-file" accept=".json,.jsonl,application/json" style="display:none;" />
             </div>
+
+            <div class="stti-replay-banner stti-hidden" id="stti-replay-banner"></div>
 
             <div class="stti-toolbar">
                 <div class="stti-toolbar-main">
@@ -272,6 +193,7 @@ export function createInspectorUI(store, options = {}) {
                 </div>
                 <div class="stti-source-bar stti-hidden" id="stti-source-bar"></div>
                 <div class="stti-stats-bar stti-hidden" id="stti-stats-bar"></div>
+                <div class="stti-rules-bar stti-hidden" id="stti-rules-bar"></div>
             </div>
 
             <div class="stti-body">
@@ -279,7 +201,7 @@ export function createInspectorUI(store, options = {}) {
                     <div class="stti-list" id="stti-list"></div>
                 </aside>
                 <section class="stti-detail" id="stti-detail">
-                    <div class="stti-empty">发送任意消息后，这里会按大类自动归集主对话、记忆库、剧情/变量、改写、生图/语音及向量重排请求。</div>
+                    <div class="stti-empty">发送任意消息后，这里会按大类自动归集主对话、记忆库、剧情/变量、改写、生图/语音及向量重排请求；也可以点击右上角「📂 导入」或直接拖入脱敏 JSON 离线回放。</div>
                 </section>
             </div>
         </div>
@@ -293,13 +215,14 @@ export function createInspectorUI(store, options = {}) {
     const catFiltersEl = overlay.querySelector('#stti-cat-filters');
     const sourceBarEl = overlay.querySelector('#stti-source-bar');
     const statsBarEl = overlay.querySelector('#stti-stats-bar');
+    const rulesBarEl = overlay.querySelector('#stti-rules-bar');
+    const replayBannerEl = overlay.querySelector('#stti-replay-banner');
+    const importFileInput = overlay.querySelector('#stti-import-file');
+    const dryRunBtn = overlay.querySelector('[data-action="arm-dry-run"]');
     const statsBtn = overlay.querySelector('[data-action="toggle-stats"]');
+    const rulesBtn = overlay.querySelector('[data-action="toggle-rules"]');
     const toggleBtn = overlay.querySelector('[data-action="toggle-capture"]');
 
-    /**
-     * 根据当前可视区域宽高与长宽比，动态调整遮罩尺寸、弹窗布局模式、侧边栏宽度与悬浮球位置。
-     * 显式写入 --stti-vw / --stti-vh + top/left，彻底规避酒馆 <=1000px 下 html 零高度塌缩问题。
-     */
     function applyDynamicLayout() {
         const vw = Math.round(Math.min(
             window.innerWidth || 1280,
@@ -325,7 +248,6 @@ export function createInspectorUI(store, options = {}) {
         modalEl.dataset.layout = nextMode;
         modalEl.dataset.mobileView = mobileView;
 
-        // 按当前视口比例动态写入 CSS 变量（严格扣除遮罩内边距，避免窄屏/半屏出现左右裁切）
         if (nextMode === 'portrait') {
             modalEl.style.setProperty('--stti-modal-w', `${vw}px`);
             modalEl.style.setProperty('--stti-modal-h', `${vh}px`);
@@ -358,19 +280,10 @@ export function createInspectorUI(store, options = {}) {
     window.visualViewport?.addEventListener('resize', applyDynamicLayout, { passive: true });
     applyDynamicLayout();
 
-    function getRecordCategoryId(r) {
-        if (r?.categoryId) return r.categoryId;
-        if (r?.sourceId === 'main') return r.taskLabel === '对话 / 静默生成' ? 'plot' : 'chat';
-        if (r?.sourceId === 'baibai' || r?.sourceId === 'shujuku') return 'memory';
-        if (r?.sourceId === 'xiaobaix') return 'plot';
-        if (r?.sourceId === 'vector') return 'vector';
-        return 'probe';
-    }
-
     function getFilteredRecords(opts = {}) {
         const catFilter = opts.category ?? filterCategory;
         const srcFilter = opts.sourceLabel ?? filterSourceLabel;
-        const all = store.getRecords();
+        const all = getActiveRecords();
         const kw = searchQuery.trim().toLowerCase();
         return all.filter(r => {
             if (catFilter === 'error') {
@@ -383,15 +296,48 @@ export function createInspectorUI(store, options = {}) {
                 const tcText = Array.isArray(r.toolCalls) && r.toolCalls.length > 0
                     ? r.toolCalls.map(tc => `${tc?.function?.name || tc?.name || ''} ${String(tc?.function?.arguments ?? tc?.arguments ?? '').slice(0, 600)}`).join(' ')
                     : '';
-                const hay = `${r.model} ${r.categoryLabel || ''} ${r.sourceLabel} ${r.taskLabel} ${r.errorMessage} ${r.rawReply.slice(0, 600)} ${tcText}`.toLowerCase();
+                const hay = `${r.model} ${r.categoryLabel || ''} ${r.sourceLabel} ${r.taskLabel} ${r.errorMessage} ${(r.rawReply || '').slice(0, 600)} ${tcText}`.toLowerCase();
                 if (!hay.includes(kw)) return false;
             }
             return true;
         });
     }
 
+    function renderReplayBanner() {
+        if (!replayBannerEl) return;
+        if (!replaySession && !importFeedbackMsg) {
+            replayBannerEl.classList.add('stti-hidden');
+            return;
+        }
+        replayBannerEl.classList.remove('stti-hidden');
+        if (replaySession) {
+            const m = replaySession.meta;
+            const liveCount = store.getRecords().length;
+            replayBannerEl.classList.remove('stti-replay-error');
+            replayBannerEl.innerHTML = `
+                <div class="stti-replay-info">
+                    <strong>📂 离线回放模式</strong>
+                    <span>正在查看 <code>${escapeHtml(m.filename)}</code>（共 ${m.count} 条${m.wireLevel ? ' · 反代最终报文' : ''}；本机实时录制仍在后台保留 ${liveCount} 条）</span>
+                </div>
+                <div class="stti-card-actions">
+                    <button type="button" class="stti-btn-mini" data-action="import-json">更换文件</button>
+                    <button type="button" class="stti-btn-mini stti-btn-active" data-action="exit-replay">返回实时录制</button>
+                </div>
+            `;
+        } else {
+            replayBannerEl.classList.add('stti-replay-error');
+            replayBannerEl.innerHTML = `
+                <div class="stti-replay-info">
+                    <strong>⚠️ 导入失败</strong>
+                    <span>${escapeHtml(importFeedbackMsg)}</span>
+                </div>
+                <button type="button" class="stti-btn-mini" data-action="dismiss-import-error">关闭</button>
+            `;
+        }
+    }
+
     function renderFilterBars() {
-        const all = store.getRecords();
+        const all = getActiveRecords();
         const catCounts = { all: all.length, chat: 0, memory: 0, plot: 0, rewrite: 0, media: 0, vector: 0, probe: 0, error: 0 };
         const sourceCounts = new Map();
         for (const r of all) {
@@ -422,7 +368,6 @@ export function createInspectorUI(store, options = {}) {
             }
         });
 
-        // 动态活跃来源二级筛选条：仅在存在非主对话插件或多个不同来源时按需出现，不占空位
         const hasNonMainSource = [...sourceCounts.keys()].some(k => k !== '主对话');
         if (!sourceBarEl || sourceCounts.size < 2 || !hasNonMainSource) {
             sourceBarEl?.classList.add('stti-hidden');
@@ -451,38 +396,34 @@ export function createInspectorUI(store, options = {}) {
             return;
         }
         statsBarEl.classList.remove('stti-hidden');
-        const summary = summarizeSessionRecords(store.getRecords());
-        if (summary.totalCalls === 0) {
-            statsBarEl.innerHTML = '<div class="stti-stats-empty">当前暂无捕获记录，发送消息后将按插件大类实时汇总调用次数与字数开销。</div>';
+        const summary = summarizeSessionRecords(getActiveRecords());
+        statsBarEl.innerHTML = renderStatsBarContentHtml(summary, filterSourceLabel, 'stti-');
+    }
+
+    function renderRulesBar() {
+        if (!rulesBarEl) return;
+        const rules = store.getCustomRules();
+        rulesBtn?.classList.toggle('stti-btn-active', showRulesBar);
+        if (rulesBtn) {
+            rulesBtn.textContent = rules.length > 0 ? `🏷️ 规则 (${rules.length})` : '🏷️ 规则';
+        }
+        if (!showRulesBar) {
+            rulesBarEl.classList.add('stti-hidden');
             return;
         }
-        const tokenPart = summary.usageCount > 0
-            ? `<span>Token <strong>↑${summary.totalPromptTokens.toLocaleString()} / ↓${summary.totalCompletionTokens.toLocaleString()}</strong>${summary.avgCacheHitPct !== null ? ` · <em class="stti-cache-ok">缓存命中 ${summary.avgCacheHitPct}%</em>` : ''}</span>`
-            : '';
-        const srcPills = summary.bySource.slice(0, 8).map(s => `
-            <button type="button" class="stti-stat-pill ${filterSourceLabel === s.sourceLabel ? 'active' : ''}" data-source-filter="${escapeHtml(s.sourceLabel)}" title="点击仅看 ${escapeHtml(s.sourceLabel)} 的请求">
-                <strong>${escapeHtml(s.sourceLabel)}</strong>
-                <span>${s.count}次</span>
-                <span>入${formatCharsShort(s.inputChars)}</span>
-                ${s.errorCount > 0 ? `<span class="stti-stat-err">${s.errorCount}错</span>` : ''}
-            </button>
-        `).join('');
-        statsBarEl.innerHTML = `
-            <div class="stti-stats-overview">
-                <span>共 <strong>${summary.totalCalls}</strong> 次调用（成功 ${summary.successCount}${summary.errorCount ? ` · <em class="stti-stat-err">失败 ${summary.errorCount}</em>` : ''}${summary.abortedCount ? ` · 中止 ${summary.abortedCount}` : ''}）</span>
-                <span>累计 <strong>入 ${formatCharsShort(summary.totalInputChars)} / 出 ${formatCharsShort(summary.totalOutputChars)}</strong></span>
-                ${tokenPart}
-                <span>总耗时 <strong>${formatDurationShort(summary.totalDurationMs)}</strong></span>
-            </div>
-            <div class="stti-stats-pills">${srcPills}</div>
-        `;
+        rulesBarEl.classList.remove('stti-hidden');
+        rulesBarEl.innerHTML = renderCustomRulesBarHtml(rules, 'stti-');
     }
 
     function updateFab() {
         const all = store.getRecords();
         const hasPending = all.some(r => r.status === 'pending');
+        const isArmed = store.isDryRunArmed();
         fab.classList.toggle('stti-fab-pending', hasPending);
         fab.classList.toggle('stti-fab-paused', !store.isEnabled());
+        fab.classList.toggle('stti-fab-dryrun', isArmed);
+        const labelEl = fab.querySelector('.stti-fab-label');
+        if (labelEl) labelEl.textContent = isArmed ? '干跑待拦' : '透视';
         const countEl = fab.querySelector('.stti-fab-count');
         if (countEl) countEl.textContent = String(all.length);
     }
@@ -502,15 +443,8 @@ export function createInspectorUI(store, options = {}) {
 
         listEl.innerHTML = items.map(r => {
             const active = r.id === selectedId ? 'active' : '';
-            const errInfo = r.status === 'error' ? describeErrorStatus(r) : null;
-            const statusIcon = r.status === 'pending'
-                ? '<span class="stti-status stti-st-pending">进行中…</span>'
-                : r.status === 'success'
-                    ? '<span class="stti-status stti-st-ok">成功</span>'
-                    : r.status === 'aborted'
-                        ? '<span class="stti-status stti-st-abort">已中止</span>'
-                        : `<span class="stti-status stti-st-err" title="${escapeHtml(errInfo.headerSuffix)}">${escapeHtml(errInfo.badgeText)}</span>`;
-            const outChars = r.rawReply.length + getToolCallsCharCount(r.toolCalls);
+            const statusIcon = renderStatusBadgeHtml(r, 'stti-');
+            const outChars = (r.rawReply || '').length + getToolCallsCharCount(r.toolCalls);
             const tm = computeTimingMetrics(r);
             const usageStr = r.usage
                 ? (r.usage.completionTokens !== undefined
@@ -571,53 +505,22 @@ export function createInspectorUI(store, options = {}) {
         }
 
         if (r.toolCalls && r.toolCalls.length > 0) {
-            const toolsHtml = r.toolCalls.map((tc, i) => {
-                const rawArgs = tc?.function?.arguments ?? tc?.arguments ?? tc;
-                const readableFields = extractReadableToolFields(rawArgs);
-                const readableBlock = readableFields
-                    ? `<div class="stti-tool-readable">${readableFields.map(f => `
-                        <div class="stti-tool-field">
-                            <div class="stti-sub-label">${escapeHtml(f.key)} (${formatChars(f.value.length)})</div>
-                            <pre class="stti-pre">${escapeHtml(f.value)}</pre>
-                        </div>
-                    `).join('')}</div>
-                    <details class="stti-tool-raw-details">
-                        <summary class="stti-sub-label">查看原始 JSON 参数</summary>
-                        <pre class="stti-pre">${escapeHtml(prettyMaybeJson(rawArgs))}</pre>
-                    </details>`
-                    : `<pre class="stti-pre">${escapeHtml(prettyMaybeJson(rawArgs))}</pre>`;
-                return `
-                <div class="stti-tool-item">
-                    <div class="stti-tool-head">
-                        <span>#${i + 1} <strong>${escapeHtml(tc?.function?.name || tc?.name || 'unknown_tool')}</strong> ${tc?.id ? `<code>${escapeHtml(tc.id)}</code>` : ''}</span>
-                        <div class="stti-card-actions">
-                            ${readableFields ? `<button type="button" class="stti-btn-mini" data-copy-tool-readable="${i}">复制可读文本</button>` : ''}
-                            <button type="button" class="stti-btn-mini" data-copy-tool-call="${i}">复制 JSON</button>
-                        </div>
-                    </div>
-                    ${readableBlock}
-                </div>
-            `;
-            }).join('');
-            parts.push(`
-                <div class="stti-card stti-card-tools">
-                    <div class="stti-card-head">
-                        <strong>工具调用 (Tool Calls · ${r.toolCalls.length} 个 · ${formatChars(getToolCallsCharCount(r.toolCalls))})</strong>
-                    </div>
-                    ${toolsHtml}
-                </div>
-            `);
+            parts.push(renderToolCallsCardHtml(r.toolCalls, 'stti-'));
         }
+
+        const emptyReplyText = r.status === 'dry-run' || r.dryRun
+            ? '(网络层干跑预览：本包已在发往上游前拦截，未产生真实模型回复，请切换至「完整输入」或「缓存对比」核验最终发包内容)'
+            : (r.status === 'pending' ? '(正在等待模型返回…)' : '(无文本正文输出，请查看上方工具调用或原始响应包)');
 
         parts.push(`
             <div class="stti-card">
                 <div class="stti-card-head">
-                    <strong>原始未美化回复 (${formatChars(r.rawReply.length)}${r.finishReason ? ` · finish: ${escapeHtml(r.finishReason)}` : ''})</strong>
+                    <strong>原始未美化回复 (${formatChars((r.rawReply || '').length)}${r.finishReason ? ` · finish: ${escapeHtml(r.finishReason)}` : ''})</strong>
                     <div class="stti-card-actions">
                         <button type="button" class="stti-btn-mini" data-copy-field="rawReply">复制全文</button>
                     </div>
                 </div>
-                <pre class="stti-pre">${r.rawReply ? escapeHtml(r.rawReply) : (r.status === 'pending' ? '(正在等待模型返回…)' : '(无文本正文输出，请查看上方工具调用或原始响应包)')}</pre>
+                <pre class="stti-pre">${r.rawReply ? escapeHtml(r.rawReply) : emptyReplyText}</pre>
             </div>
         `);
 
@@ -626,9 +529,9 @@ export function createInspectorUI(store, options = {}) {
 
     function renderInputMsgCards(r) {
         const kw = msgSearchQuery.trim().toLowerCase();
-        const totalMsgChars = r.messages.reduce((s, m) => s + m.chars, 0) || 1;
+        const totalMsgChars = (r.messages || []).reduce((s, m) => s + (m.chars || 0), 0) || 1;
 
-        const filteredMsgs = r.messages.filter(m => {
+        const filteredMsgs = (r.messages || []).filter(m => {
             if (msgRoleFilter !== 'all' && m.role !== msgRoleFilter) return false;
             if (kw) {
                 const hay = `${m.role} ${m.name || ''} ${m.content} ${m.toolCalls ? JSON.stringify(m.toolCalls) : ''}`.toLowerCase();
@@ -639,10 +542,10 @@ export function createInspectorUI(store, options = {}) {
 
         const msgCards = filteredMsgs.map(m => {
             const key = `${r.id}:${m.index}`;
-            const isLong = m.content.length > 420 || Boolean(m.toolCalls?.length);
+            const isLong = (m.content || '').length > 420 || Boolean(m.toolCalls?.length);
             const isExpanded = expandAllMsgs || expandedMsgKeys.has(key) || !isLong;
-            const pct = Math.min(100, Math.max(1, Math.round((m.chars / totalMsgChars) * 100)));
-            const remainChars = Math.max(0, m.content.length - 420);
+            const pct = Math.min(100, Math.max(1, Math.round(((m.chars || 0) / totalMsgChars) * 100)));
+            const remainChars = Math.max(0, (m.content || '').length - 420);
             const shownText = isExpanded
                 ? (m.content || (m.toolCalls?.length ? `（纯工具调用消息，共 ${m.toolCalls.length} 个 tool_call）` : ''))
                 : remainChars > 0
@@ -721,7 +624,7 @@ export function createInspectorUI(store, options = {}) {
         return `
             <div class="stti-input-bar">
                 <div class="stti-input-summary">
-                    共 <strong>${r.messages.length}</strong> 条消息，总计 <strong>${formatChars(r.totalInputChars)}</strong>
+                    共 <strong>${(r.messages || []).length}</strong> 条消息，总计 <strong>${formatChars(r.totalInputChars)}</strong>
                     ${r.tools?.length ? `（含 ${r.tools.length} 个工具定义）` : ''}
                 </div>
                 <div class="stti-input-controls">
@@ -765,7 +668,7 @@ export function createInspectorUI(store, options = {}) {
     }
 
     function resolveCompareBase(r) {
-        const all = store.getRecords();
+        const all = getActiveRecords();
         const chosenId = compareBaseByRec.get(r.id);
         if (chosenId !== undefined) {
             const hit = all.find(x => x.id === chosenId && x.id !== r.id);
@@ -775,140 +678,17 @@ export function createInspectorUI(store, options = {}) {
     }
 
     function renderDiffTab(r) {
-        const all = store.getRecords();
-        const candidates = all.filter(x => x.id !== r.id && Array.isArray(x.messages) && x.messages.length > 0);
-        if (candidates.length === 0) {
-            return `
-                <div class="stti-notice">
-                    <div class="stti-notice-title">尚无可供对比的另一条请求</div>
-                    <div>至少捕获 2 条带消息输入的请求后，这里会自动对比前后两次发送的完整上下文，一键标出破坏 Prompt Cache 前缀的具体位置。</div>
-                </div>
-            `;
-        }
-        const baseRec = resolveCompareBase(r) || candidates[0];
-        const cmp = compareRequestInputs(baseRec, r);
-        if (!cmp) {
-            return `<div class="stti-list-empty">无法生成对比结果</div>`;
-        }
-
-        const optHtml = candidates.map(c => {
-            const sel = c.id === baseRec.id ? 'selected' : '';
-            const label = `#${c.id} [${c.sourceLabel || '请求'}] ${c.model || '(无模型)'} · ${formatTime(c.startedAt)} (${c.messages.length}条 / ${formatCharsShort(c.totalInputChars || 0)})`;
-            return `<option value="${c.id}" ${sel}>${escapeHtml(label)}</option>`;
-        }).join('');
-
-        const deltaSign = cmp.totalCharDelta >= 0 ? '+' : '';
-        const tokDeltaHtml = cmp.promptTokenDelta !== null
-            ? `<span class="stti-meta-pill">Prompt Token ${cmp.promptTokenDelta >= 0 ? '+' : ''}${cmp.promptTokenDelta.toLocaleString()}</span>`
-            : '';
-
-        const firstBreakSnippetHtml = cmp.firstDiff && cmp.firstDiff.kind !== 'added' ? `
-            <div class="stti-diff-break-box">
-                <div class="stti-diff-break-line stti-diff-del"><span>基准 #${baseRec.id}</span><code>${escapeHtml(cmp.firstDiff.baseSnippet)}</code></div>
-                <div class="stti-diff-break-line stti-diff-add"><span>当前 #${r.id}</span><code>${escapeHtml(cmp.firstDiff.currSnippet)}</code></div>
-            </div>
-        ` : '';
-
-        const toolsCardHtml = cmp.toolsChanged ? `
-            <div class="stti-card stti-card-error">
-                <div class="stti-card-head">
-                    <strong>🔥 工具定义变动 (tools)</strong>
-                    <span>${cmp.toolsChanged.prevCount} → ${cmp.toolsChanged.currCount} 个 (${cmp.toolsChanged.charDelta >= 0 ? '+' : ''}${formatCharsShort(cmp.toolsChanged.charDelta)})</span>
-                </div>
-                <div class="stti-kv"><div>工具定义位于上下文前缀顶端，变动会令整段 Prompt Cache 从头重建。可切到「完整输入」查看 tools 详情。</div></div>
-            </div>
-        ` : '';
-
-        const shownRows = diffOnlyChanged ? cmp.rows.filter(row => row.status !== 'same') : cmp.rows;
-        const rowsHtml = shownRows.length === 0
-            ? `<div class="stti-list-empty">当前筛选下无变动消息（两次请求消息内容完全一致）。</div>`
-            : shownRows.map(row => {
-                const diffKey = `${baseRec.id}->${r.id}:${row.index}`;
-                const autoOpen = Boolean(row.isFirstBreak && row.status === 'modified');
-                const isOpenDiff = autoOpen ? !expandedDiffKeys.has(`closed:${diffKey}`) : expandedDiffKeys.has(diffKey);
-
-                const badgeHtml = row.status === 'same'
-                    ? (row.inPrefix ? '<span class="stti-diff-tag stti-diff-tag-ok">✓ 缓存前缀</span>' : '<span class="stti-diff-tag">一致</span>')
-                    : row.status === 'modified'
-                        ? `<span class="stti-diff-tag ${row.isFirstBreak ? 'stti-diff-tag-break' : 'stti-diff-tag-warn'}">${row.isFirstBreak ? '🔥 首次缓存断点' : '已改动'}</span>`
-                        : row.status === 'added'
-                            ? '<span class="stti-diff-tag stti-diff-tag-add">+ 新增消息</span>'
-                            : '<span class="stti-diff-tag stti-diff-tag-del">- 已移除</span>';
-
-                const charDiffStr = row.status === 'same'
-                    ? formatCharsShort(row.currChars)
-                    : `${formatCharsShort(row.baseChars)} → ${formatCharsShort(row.currChars)} (${row.charDelta >= 0 ? '+' : ''}${formatCharsShort(row.charDelta)})`;
-
-                let bodyHtml = '';
-                if (isOpenDiff) {
-                    if (row.status === 'modified') {
-                        const ld = computeLineDiff(row.baseMsg?.content || '', row.currMsg?.content || '');
-                        bodyHtml = `
-                            <div class="stti-line-diff">
-                                ${ld.hunks.map(h => {
-                                    if (h.type === 'skip') return `<div class="stti-dl stti-dl-skip">${escapeHtml(h.text)}</div>`;
-                                    const prefix = h.type === 'add' ? '+' : h.type === 'del' ? '-' : ' ';
-                                    return `<div class="stti-dl stti-dl-${h.type}"><span class="stti-dl-sign">${prefix}</span><span class="stti-dl-txt">${escapeHtml(h.text)}</span></div>`;
-                                }).join('')}
-                            </div>
-                        `;
-                    } else if (row.status === 'added') {
-                        const t = row.currMsg?.content || '';
-                        bodyHtml = `<pre class="stti-pre stti-diff-add-pre">${escapeHtml(t.length > 2400 ? `${t.slice(0, 2400)}\n…（剩余 ${t.length - 2400} 字请切到「完整输入」查看）` : t)}</pre>`;
-                    } else if (row.status === 'removed') {
-                        const t = row.baseMsg?.content || '';
-                        bodyHtml = `<pre class="stti-pre stti-diff-del-pre">${escapeHtml(t.length > 2400 ? `${t.slice(0, 2400)}\n…（已省略剩余 ${t.length - 2400} 字）` : t)}</pre>`;
-                    } else {
-                        const t = row.currMsg?.content || '';
-                        bodyHtml = `<pre class="stti-pre">${escapeHtml(t.slice(0, 400))}${t.length > 400 ? '…' : ''}</pre>`;
-                    }
-                }
-
-                return `
-                    <div class="stti-msg-card stti-diff-card stti-diff-card-${row.status}${row.isFirstBreak ? ' stti-diff-card-break' : ''}">
-                        <div class="stti-msg-head">
-                            <div class="stti-msg-title">
-                                ${badgeHtml}
-                                <span class="stti-role stti-role-${escapeHtml(row.role || 'user')}">${escapeHtml(row.role || 'unknown')}</span>
-                                ${row.roleChanged ? `<span class="stti-diff-tag stti-diff-tag-del">原 ${escapeHtml(row.baseRole)}</span>` : ''}
-                                <span class="stti-msg-idx">#${row.index}${row.name ? ` · ${escapeHtml(row.name)}` : ''}</span>
-                                <span class="stti-msg-size">${escapeHtml(charDiffStr)}</span>
-                            </div>
-                            <div class="stti-card-actions">
-                                <button type="button" class="stti-btn-mini" data-toggle-diff="${escapeHtml(diffKey)}" data-auto-open="${autoOpen ? '1' : '0'}">${isOpenDiff ? '收起对比' : '展开行级差异'}</button>
-                            </div>
-                        </div>
-                        ${bodyHtml}
-                    </div>
-                `;
-            }).join('');
-
-        return `
-            <div class="stti-diff-toolbar">
-                <label class="stti-diff-picker">
-                    <span>对比基准：</span>
-                    <select class="stti-select" id="stti-diff-base">${optHtml}</select>
-                </label>
-                <div class="stti-card-actions">
-                    <button type="button" class="stti-btn-mini ${diffOnlyChanged ? 'stti-btn-active' : ''}" data-action="toggle-diff-only">${diffOnlyChanged ? `仅看变动 (${cmp.modifiedCount + cmp.addedCount + cmp.removedCount})` : `显示全部 (${cmp.rows.length})`}</button>
-                </div>
-            </div>
-            <div class="stti-diff-verdict stti-diff-verdict-${cmp.verdict.level}">
-                <div class="stti-diff-verdict-top">
-                    <strong>${escapeHtml(cmp.verdict.title)}</strong>
-                    <div class="stti-card-actions">
-                        <span class="stti-meta-pill">有效前缀一致度 ${cmp.effectiveCacheRatio}%</span>
-                        <span class="stti-meta-pill">输入变化 ${deltaSign}${formatCharsShort(cmp.totalCharDelta)}</span>
-                        ${tokDeltaHtml}
-                    </div>
-                </div>
-                <div class="stti-diff-verdict-desc">${escapeHtml(cmp.verdict.detail)}</div>
-                <div class="stti-diff-meter"><div class="stti-diff-meter-fill stti-diff-meter-${cmp.verdict.level}" style="width:${Math.max(2, Math.min(100, cmp.effectiveCacheRatio))}%"></div></div>
-                ${firstBreakSnippetHtml}
-            </div>
-            ${toolsCardHtml}
-            <div class="stti-msg-list" style="display:flex;flex-direction:column;gap:8px;">${rowsHtml}</div>
-        `;
+        const all = getActiveRecords();
+        const baseRec = resolveCompareBase(r);
+        return renderDiffTabSharedHtml({
+            record: r,
+            allRecords: all,
+            baseRec,
+            diffOnlyChanged,
+            expandedDiffKeys,
+            clsPrefix: 'stti-',
+            selectId: 'stti-diff-base',
+        });
     }
 
     function renderDiagTab(r) {
@@ -927,18 +707,20 @@ export function createInspectorUI(store, options = {}) {
                 tm.cacheCreationTokens !== null ? `缓存写入 ${tm.cacheCreationTokens.toLocaleString()} tok` : '',
             ].filter(Boolean).join(' · ')
             : '';
+        const wiCount = r.contextSnapshot?.worldInfoEntries?.length || 0;
 
         return `
             <div class="stti-card">
                 <div class="stti-card-head"><strong>基础诊断信息</strong></div>
                 <div class="stti-kv">
                     <div><span>业务大类：</span><strong>${escapeHtml(r.categoryLabel || '探针/其他')}</strong></div>
-                    <div><span>来源归类：</span><strong>${escapeHtml(r.sourceLabel)} / ${escapeHtml(r.taskLabel)}</strong></div>
-                    <div><span>通道类型：</span><strong>${r.transport === 'tavern-backend' ? '酒馆后端转发 (Same-Origin · 转换前中间层)' : '浏览器直连外部端点 (Direct External · 最终真实报文)'}</strong></div>
+                    <div><span>来源归类：</span><strong>${escapeHtml(r.sourceLabel)} / ${escapeHtml(r.taskLabel)}${r.customRuleId ? '（自定义规则命中）' : ''}</strong></div>
+                    <div><span>通道类型：</span><strong>${r.transport === 'local-reverse-proxy' ? '本地反代最终真实报文' : (r.transport === 'tavern-backend' ? '酒馆后端转发 (Same-Origin · 转换前中间层)' : '浏览器直连外部端点 (Direct External · 最终真实报文)')}</strong></div>
                     <div><span>请求地址：</span><code>${escapeHtml(r.url)}</code></div>
-                    <div><span>HTTP 状态：</span><strong>${r.httpStatus ?? '-'} ${escapeHtml(r.httpStatusText)}${r.status === 'error' ? escapeHtml(describeErrorStatus(r).diagNote) : ''}</strong></div>
+                    <div><span>HTTP 状态：</span><strong>${r.status === 'dry-run' ? '干跑预览已拦截（未发往上游）' : `${r.httpStatus ?? '-'} ${escapeHtml(r.httpStatusText)}${r.status === 'error' ? escapeHtml(describeErrorStatus(r).diagNote) : ''}`}</strong></div>
                     <div><span>流式时间轴：</span><strong>${escapeHtml(timingRow)}</strong></div>
                     ${cacheRow ? `<div><span>缓存统计：</span><strong class="stti-cache-ok">${escapeHtml(cacheRow)}</strong></div>` : ''}
+                    ${wiCount > 0 ? `<div><span>世界书激活快照：</span><strong>本轮激活 ${wiCount} 条（已接入缓存断点归因）</strong></div>` : ''}
                     <div><span>Token 统计：</span><strong>${r.usage ? escapeHtml(JSON.stringify(r.usage)) : '服务端未返回 usage 字段'}</strong></div>
                     ${r.serverTransformHints?.length ? `<div><span>后端二次转换：</span><strong>${escapeHtml(r.serverTransformHints.join('；'))}</strong></div>` : ''}
                 </div>
@@ -965,7 +747,13 @@ export function createInspectorUI(store, options = {}) {
             return;
         }
 
-        const outChars = r.rawReply.length + getToolCallsCharCount(r.toolCalls);
+        const all = getActiveRecords();
+        const baseRec = resolveCompareBase(r);
+        const cmpForDiag = baseRec ? compareRequestInputs(baseRec, r) : null;
+        const attrForDiag = (baseRec && cmpForDiag) ? analyzeCacheBreakAttribution(baseRec, r, cmpForDiag) : null;
+        const diagHints = diagnoseRecord(r, all, cmpForDiag, attrForDiag);
+
+        const outChars = (r.rawReply || '').length + getToolCallsCharCount(r.toolCalls);
         const tm = computeTimingMetrics(r);
         const timingBadge = formatTimingBadge(r);
         const usageBadge = r.usage
@@ -1004,12 +792,15 @@ export function createInspectorUI(store, options = {}) {
             </div>
             <div class="stti-tabs">
                 <button type="button" class="stti-tab ${activeTab === 'reply' ? 'active' : ''}" data-tab="reply">原始回复</button>
-                <button type="button" class="stti-tab ${activeTab === 'input' ? 'active' : ''}" data-tab="input">完整输入 (${r.messages.length})</button>
+                <button type="button" class="stti-tab ${activeTab === 'input' ? 'active' : ''}" data-tab="input">完整输入 (${(r.messages || []).length})</button>
                 <button type="button" class="stti-tab ${activeTab === 'diff' ? 'active' : ''}" data-tab="diff">缓存对比</button>
                 <button type="button" class="stti-tab ${activeTab === 'raw' ? 'active' : ''}" data-tab="raw">原始响应包</button>
                 <button type="button" class="stti-tab ${activeTab === 'diag' ? 'active' : ''}" data-tab="diag">调用诊断</button>
             </div>
-            <div class="stti-detail-scroll">${tabContent}</div>
+            <div class="stti-detail-scroll">
+                ${renderDiagnosticHintsHtml(diagHints, 'stti-')}
+                ${tabContent}
+            </div>
         `;
     }
 
@@ -1017,11 +808,67 @@ export function createInspectorUI(store, options = {}) {
         updateFab();
         toggleBtn.textContent = store.isEnabled() ? '暂停录制' : '恢复录制';
         toggleBtn.classList.toggle('stti-btn-warn', !store.isEnabled());
+        const isArmed = store.isDryRunArmed();
+        if (dryRunBtn) {
+            dryRunBtn.textContent = isArmed ? '🧪 待拦包(点取消)' : '🧪 干跑一包';
+            dryRunBtn.classList.toggle('stti-btn-dryrun-armed', isArmed);
+        }
         if (!isOpen) return;
+        renderReplayBanner();
         renderFilterBars();
         renderStatsBar();
+        renderRulesBar();
         renderList();
         renderDetail();
+    }
+
+    function loadImportedText(text, filename = 'imported-traffic.json') {
+        try {
+            const parsed = parseImportedTrafficJson(text, {
+                filename,
+                customRules: store.getCustomRules(),
+            });
+            replaySession = parsed;
+            importFeedbackMsg = '';
+            filterCategory = 'all';
+            filterSourceLabel = 'all';
+            selectedId = parsed.records[0]?.id ?? null;
+            compareBaseByRec.clear();
+            expandedDiffKeys.clear();
+            expandedMsgKeys.clear();
+            if (layoutMode === 'portrait') {
+                mobileView = 'list';
+                modalEl.dataset.mobileView = 'list';
+            }
+            renderAll();
+        } catch (err) {
+            importFeedbackMsg = err instanceof Error ? err.message : String(err);
+            renderReplayBanner();
+        }
+    }
+
+    function handleImportFiles(fileList) {
+        const file = fileList?.[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => loadImportedText(String(reader.result || ''), file.name);
+        reader.onerror = () => {
+            importFeedbackMsg = '读取本地文件失败';
+            renderReplayBanner();
+        };
+        reader.readAsText(file, 'utf-8');
+    }
+
+    function applyRulesUpdate(nextRules) {
+        store.setCustomRules(nextRules);
+        const saved = store.getCustomRules();
+        if (replaySession) {
+            for (const rec of replaySession.records) {
+                applyCustomRulesToRecord(rec, saved);
+            }
+        }
+        options.onSettingsChange?.({ customRules: saved });
+        renderAll();
     }
 
     function open() {
@@ -1029,7 +876,24 @@ export function createInspectorUI(store, options = {}) {
         if (layoutMode === 'portrait') {
             mobileView = 'list';
         }
-        // 打开时置于 body 末尾，确保在 z-index 同为 2147483647 时稳压第三方悬浮球/看板娘之上
+        if (overlay.parentNode === document.body && document.body.lastElementChild !== overlay) {
+            document.body.appendChild(overlay);
+        }
+        overlay.classList.remove('stti-hidden');
+        applyDynamicLayout();
+        renderAll();
+    }
+
+    function openRecord(recordId, tab = 'reply') {
+        replaySession = null;
+        filterCategory = 'all';
+        filterSourceLabel = 'all';
+        selectedId = recordId;
+        activeTab = tab;
+        isOpen = true;
+        if (layoutMode === 'portrait') {
+            mobileView = 'detail';
+        }
         if (overlay.parentNode === document.body && document.body.lastElementChild !== overlay) {
             document.body.appendChild(overlay);
         }
@@ -1042,6 +906,35 @@ export function createInspectorUI(store, options = {}) {
         isOpen = false;
         overlay.classList.add('stti-hidden');
     }
+
+    // 拖拽 JSON / JSONL 文件到弹窗直接进入回放模式
+    let dragCounter = 0;
+    modalEl.addEventListener('dragenter', (e) => {
+        if (!e.dataTransfer?.types?.includes('Files')) return;
+        e.preventDefault();
+        dragCounter += 1;
+        modalEl.classList.add('stti-drag-over');
+    });
+    modalEl.addEventListener('dragover', (e) => {
+        if (!e.dataTransfer?.types?.includes('Files')) return;
+        e.preventDefault();
+    });
+    modalEl.addEventListener('dragleave', () => {
+        dragCounter = Math.max(0, dragCounter - 1);
+        if (dragCounter === 0) modalEl.classList.remove('stti-drag-over');
+    });
+    modalEl.addEventListener('drop', (e) => {
+        dragCounter = 0;
+        modalEl.classList.remove('stti-drag-over');
+        if (!e.dataTransfer?.files?.length) return;
+        e.preventDefault();
+        handleImportFiles(e.dataTransfer.files);
+    });
+
+    importFileInput?.addEventListener('change', (e) => {
+        handleImportFiles(e.target.files);
+        e.target.value = '';
+    });
 
     // 事件绑定
     overlay.addEventListener('click', (e) => {
@@ -1065,7 +958,6 @@ export function createInspectorUI(store, options = {}) {
 
         if (target.dataset.filter) {
             filterCategory = target.dataset.filter;
-            // 若当前已选的二级来源在新大类下没有记录，自动重置来源筛选避免落入空列表
             if (filterSourceLabel !== 'all' && getFilteredRecords({ category: filterCategory, sourceLabel: filterSourceLabel }).length === 0) {
                 filterSourceLabel = 'all';
             }
@@ -1078,7 +970,6 @@ export function createInspectorUI(store, options = {}) {
 
         if (target.dataset.sourceFilter !== undefined) {
             filterSourceLabel = target.dataset.sourceFilter;
-            // 若选中的具体插件在当前大类下无记录，自动切回「全部」跨大类展示该插件全部请求
             if (filterSourceLabel !== 'all' && filterCategory !== 'all' && filterCategory !== 'error' &&
                 getFilteredRecords({ category: filterCategory, sourceLabel: filterSourceLabel }).length === 0) {
                 filterCategory = 'all';
@@ -1119,12 +1010,19 @@ export function createInspectorUI(store, options = {}) {
             return;
         }
 
-        const currentRec = store.getRecords().find(r => r.id === selectedId);
+        if (target.dataset.ruleDelete) {
+            const delId = target.dataset.ruleDelete;
+            const next = store.getCustomRules().filter(r => r.id !== delId);
+            applyRulesUpdate(next);
+            return;
+        }
+
+        const currentRec = getActiveRecords().find(r => r.id === selectedId);
 
         if (target.dataset.copyMsg !== undefined && currentRec) {
             const idx = Number(target.dataset.copyMsg);
-            const msg = currentRec.messages[idx];
-            if (msg) copyText(msg.content, target);
+            const msg = currentRec.messages?.[idx];
+            if (msg) copyTextWithFeedback(msg.content, target);
             return;
         }
 
@@ -1133,7 +1031,7 @@ export function createInspectorUI(store, options = {}) {
             const tc = currentRec.toolCalls?.[idx];
             const fields = tc ? extractReadableToolFields(tc?.function?.arguments ?? tc?.arguments ?? tc) : null;
             if (fields) {
-                copyText(fields.map(f => `[${f.key}]\n${f.value}`).join('\n\n'), target);
+                copyTextWithFeedback(fields.map(f => `[${f.key}]\n${f.value}`).join('\n\n'), target);
             }
             return;
         }
@@ -1141,50 +1039,121 @@ export function createInspectorUI(store, options = {}) {
         if (target.dataset.copyToolCall !== undefined && currentRec) {
             const idx = Number(target.dataset.copyToolCall);
             const tc = currentRec.toolCalls?.[idx];
-            if (tc) copyText(prettyMaybeJson(tc?.function?.arguments ?? tc?.arguments ?? tc), target);
+            if (tc) copyTextWithFeedback(prettyMaybeJson(tc?.function?.arguments ?? tc?.arguments ?? tc), target);
             return;
         }
 
         if (target.dataset.copyField && currentRec) {
             const f = target.dataset.copyField;
-            if (f === 'error') copyText(currentRec.errorMessage, target);
-            else if (f === 'reasoning') copyText(currentRec.reasoning, target);
-            else if (f === 'rawReply') copyText(currentRec.rawReply, target);
-            else if (f === 'tools') copyText(JSON.stringify(currentRec.tools ?? [], null, 2), target);
+            if (f === 'error') copyTextWithFeedback(currentRec.errorMessage, target);
+            else if (f === 'reasoning') copyTextWithFeedback(currentRec.reasoning, target);
+            else if (f === 'rawReply') copyTextWithFeedback(currentRec.rawReply, target);
+            else if (f === 'tools') copyTextWithFeedback(JSON.stringify(currentRec.tools ?? [], null, 2), target);
             else if (f === 'customBody') {
                 const blocks = [];
                 if (currentRec.customIncludeBody) blocks.push(`# custom_include_body\n${currentRec.customIncludeBody}`);
                 if (currentRec.customExcludeBody) blocks.push(`# custom_exclude_body\n${currentRec.customExcludeBody}`);
-                copyText(blocks.join('\n\n'), target);
-            }
-            else if (f === 'allMessages') {
-                const txt = currentRec.messages.map(m => `=== [${m.index}] ${m.role}${m.name ? ` (${m.name})` : ''} ===\n${m.content}`).join('\n\n');
-                copyText(txt, target);
-            } else if (f === 'rawResponsePreview') copyText(currentRec.rawResponsePreview, target);
-            else if (f === 'rawRequestBody') copyText(typeof currentRec.rawRequestBody === 'string' ? currentRec.rawRequestBody : JSON.stringify(currentRec.rawRequestBody ?? {}, null, 2), target);
-            else if (f === 'callerStack') copyText((currentRec.callerStack || []).join('\n'), target);
+                copyTextWithFeedback(blocks.join('\n\n'), target);
+            } else if (f === 'allMessages') {
+                const txt = (currentRec.messages || []).map(m => `=== [${m.index}] ${m.role}${m.name ? ` (${m.name})` : ''} ===\n${m.content}`).join('\n\n');
+                copyTextWithFeedback(txt, target);
+            } else if (f === 'rawResponsePreview') copyTextWithFeedback(currentRec.rawResponsePreview, target);
+            else if (f === 'rawRequestBody') copyTextWithFeedback(typeof currentRec.rawRequestBody === 'string' ? currentRec.rawRequestBody : JSON.stringify(currentRec.rawRequestBody ?? {}, null, 2), target);
+            else if (f === 'callerStack') copyTextWithFeedback((currentRec.callerStack || []).join('\n'), target);
             return;
         }
 
         const action = target.dataset.action;
         if (action === 'close') close();
-        else if (action === 'toggle-stats') {
+        else if (action === 'arm-dry-run') {
+            const nextArmed = !store.isDryRunArmed();
+            if (nextArmed && !store.isEnabled()) {
+                store.setEnabled(true);
+                options.onSettingsChange?.({ enabled: true });
+            }
+            store.setDryRunArmed(nextArmed);
+            if (nextArmed) {
+                try {
+                    globalThis.toastr?.info?.(
+                        '干跑抓包已武装：请照常发送一条消息，本插件会在发往上游前自动拦截（0 Token 消耗）并弹开完整输入预览。',
+                        '请求透视镜 · 干跑就绪',
+                        { timeOut: 4500 },
+                    );
+                } catch { /* ignore */ }
+                close();
+            } else {
+                renderAll();
+            }
+        } else if (action === 'toggle-stats') {
             showStatsBar = !showStatsBar;
+            if (showStatsBar && layoutMode === 'portrait' && mobileView === 'detail') {
+                mobileView = 'list';
+                modalEl.dataset.mobileView = 'list';
+                renderList();
+            }
             renderStatsBar();
+        } else if (action === 'toggle-rules') {
+            showRulesBar = !showRulesBar;
+            if (showRulesBar && layoutMode === 'portrait' && mobileView === 'detail') {
+                mobileView = 'list';
+                modalEl.dataset.mobileView = 'list';
+                renderList();
+            }
+            renderRulesBar();
+        } else if (action === 'close-rules') {
+            showRulesBar = false;
+            renderRulesBar();
+        } else if (action === 'add-custom-rule') {
+            const matchType = rulesBarEl?.querySelector('[data-rule-field="matchType"]')?.value || 'keyword';
+            const patternEl = rulesBarEl?.querySelector('[data-rule-field="pattern"]');
+            const pattern = String(patternEl?.value || '').trim();
+            if (!pattern) {
+                patternEl?.focus();
+                return;
+            }
+            const categoryId = rulesBarEl?.querySelector('[data-rule-field="categoryId"]')?.value || 'probe';
+            const sourceLabel = String(rulesBarEl?.querySelector('[data-rule-field="sourceLabel"]')?.value || '').trim();
+            const taskLabel = String(rulesBarEl?.querySelector('[data-rule-field="taskLabel"]')?.value || '').trim();
+            const next = [
+                ...store.getCustomRules(),
+                { id: `r_${Date.now().toString(36)}`, enabled: true, matchType, pattern, categoryId, sourceLabel, taskLabel },
+            ];
+            applyRulesUpdate(next);
+        } else if (action === 'import-json') {
+            importFileInput?.click();
+        } else if (action === 'exit-replay') {
+            replaySession = null;
+            importFeedbackMsg = '';
+            selectedId = store.getRecords()[0]?.id ?? null;
+            filterCategory = 'all';
+            filterSourceLabel = 'all';
+            compareBaseByRec.clear();
+            expandedDiffKeys.clear();
+            renderAll();
+        } else if (action === 'dismiss-import-error') {
+            importFeedbackMsg = '';
+            renderReplayBanner();
         } else if (action === 'toggle-diff-only') {
             diffOnlyChanged = !diffOnlyChanged;
             renderDetail();
         } else if (action === 'copy-help-card' && currentRec) {
+            const all = getActiveRecords();
             const baseRec = resolveCompareBase(currentRec);
             const cmp = baseRec ? compareRequestInputs(baseRec, currentRec) : null;
-            copyText(buildDiagnosticCardMarkdown(currentRec, cmp), target);
+            const attr = (baseRec && cmp) ? analyzeCacheBreakAttribution(baseRec, currentRec, cmp) : null;
+            const hints = diagnoseRecord(currentRec, all, cmp, attr);
+            copyTextWithFeedback(buildDiagnosticCardMarkdown(currentRec, cmp, attr, hints), target);
         } else if (action === 'back-to-list') {
             mobileView = 'list';
             modalEl.dataset.mobileView = 'list';
             renderList();
-        }
-        else if (action === 'clear') {
-            store.clear();
+        } else if (action === 'clear') {
+            if (replaySession) {
+                replaySession = null;
+                importFeedbackMsg = '';
+            } else {
+                store.clear();
+            }
             selectedId = null;
             filterSourceLabel = 'all';
             mobileView = 'list';
@@ -1202,15 +1171,24 @@ export function createInspectorUI(store, options = {}) {
             renderDetail();
         } else if (action === 'export-json') {
             const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-            downloadFile(`st-traffic-safe-${ts}.json`, store.buildSafeExportJson(getFilteredRecords()), 'application/json;charset=utf-8');
+            downloadTextFile(`st-traffic-safe-${ts}.json`, store.buildSafeExportJson(getFilteredRecords()), 'application/json;charset=utf-8');
         } else if (action === 'export-md') {
             const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-            downloadFile(`st-traffic-safe-${ts}.md`, store.buildSafeExportMarkdown(getFilteredRecords()), 'text/markdown;charset=utf-8');
+            const md = replaySession ? buildSharedExportMarkdown(getFilteredRecords()) : store.buildSafeExportMarkdown(getFilteredRecords());
+            downloadTextFile(`st-traffic-safe-${ts}.md`, md, 'text/markdown;charset=utf-8');
         } else if (action === 'export-single-json' && currentRec) {
-            downloadFile(`st-request-${currentRec.id}.json`, store.buildSafeExportJson([currentRec]), 'application/json;charset=utf-8');
+            downloadTextFile(`st-request-${currentRec.id}.json`, store.buildSafeExportJson([currentRec]), 'application/json;charset=utf-8');
         } else if (action === 'export-single-md' && currentRec) {
-            downloadFile(`st-request-${currentRec.id}.md`, store.buildSafeExportMarkdown([currentRec]), 'text/markdown;charset=utf-8');
+            const md = replaySession ? buildSharedExportMarkdown([currentRec]) : store.buildSafeExportMarkdown([currentRec]);
+            downloadTextFile(`st-request-${currentRec.id}.md`, md, 'text/markdown;charset=utf-8');
         }
+    });
+
+    rulesBarEl?.addEventListener('change', (e) => {
+        const toggleId = e.target?.dataset?.ruleToggle;
+        if (!toggleId) return;
+        const next = store.getCustomRules().map(r => (r.id === toggleId ? { ...r, enabled: e.target.checked } : r));
+        applyRulesUpdate(next);
     });
 
     listSearchEl.addEventListener('input', () => {
@@ -1245,7 +1223,12 @@ export function createInspectorUI(store, options = {}) {
             updateFab();
             return;
         }
-        // 当用户在搜索框打字或展开下拉菜单时避免重绘打断焦点（兼容流式刷新期间切换对比基准）
+        // 回放模式下后台继续抓包但仅刷新顶部统计数字，不抢占当前离线回放视图
+        if (replaySession) {
+            updateFab();
+            renderReplayBanner();
+            return;
+        }
         const activeId = document.activeElement?.id;
         if (activeId === 'stti-msg-search' || activeId === 'stti-list-search' || activeId === 'stti-diff-base' || activeId === 'stti-role-filter') {
             updateFab();
@@ -1253,12 +1236,18 @@ export function createInspectorUI(store, options = {}) {
             renderList();
             return;
         }
+        if (rulesBarEl?.contains(document.activeElement)) {
+            updateFab();
+            return;
+        }
         renderAll();
     });
 
     return {
         open,
+        openRecord,
         close,
+        importTrafficText: loadImportedText,
         setShowFab: (v) => {
             showFab = Boolean(v);
             fab.classList.toggle('stti-hidden', !showFab);

@@ -1,21 +1,45 @@
 /**
  * ST-Traffic-Inspector 方案 B 独立 Web 审查面板逻辑
- * 支持 SSE 实时推送、按页面宽高比动态切换布局、手机竖屏单栏返回、接入地址生成器、v1.3.0 缓存对比与流式耗时分析。
+ * v1.4.0：复用 core/render-shared.js，支持 SSE 实时推送、离线 JSON/JSONL 导入回放、缓存断点归因、自动体检条、可读工具参数与自定义归类规则。
  */
 
 import {
+    analyzeCacheBreakAttribution,
     buildDiagnosticCardMarkdown,
     compareRequestInputs,
-    computeLineDiff,
     computeTimingMetrics,
     describeErrorStatus,
+    diagnoseRecord,
     findDefaultCompareTarget,
-    formatCharsShort,
     formatDurationShort,
     formatTimingBadge,
     getToolCallsCharCount,
     summarizeSessionRecords,
 } from '/inspector/core/analytics.js';
+import {
+    buildSharedExportMarkdown,
+    copyTextWithFeedback,
+    downloadTextFile,
+    escapeHtml,
+    extractReadableToolFields,
+    formatChars,
+    formatDuration,
+    formatTime,
+    getRecordCategoryId,
+    parseImportedTrafficJson,
+    prettyMaybeJson,
+    renderCustomRulesBarHtml,
+    renderDiagnosticHintsHtml,
+    renderDiffTabSharedHtml,
+    renderStatsBarContentHtml,
+    renderStatusBadgeHtml,
+    renderToolCallsCardHtml,
+} from '/inspector/core/render-shared.js';
+import {
+    applyCustomRulesToRecord,
+    loadLocalCustomRules,
+    saveLocalCustomRules,
+} from '/inspector/core/rules.js';
 
 const appEl = document.getElementById('app');
 const listEl = document.getElementById('record-list');
@@ -31,9 +55,20 @@ const dynLanEl = document.getElementById('dyn-lan-url');
 const defaultUpstreamEl = document.getElementById('default-upstream-input');
 const optPersistEl = document.getElementById('opt-persist');
 const lanHintEl = document.getElementById('lan-hint');
+const catFiltersEl = document.getElementById('cat-filters');
+const sourceBarEl = document.getElementById('source-bar');
+const statsBarEl = document.getElementById('stats-bar');
+const rulesBarEl = document.getElementById('rules-bar');
+const replayBannerEl = document.getElementById('replay-banner');
+const toggleStatsBtn = document.getElementById('btn-toggle-stats');
+const toggleRulesBtn = document.getElementById('btn-toggle-rules');
+const importFileInput = document.getElementById('import-file-input');
 
 const state = {
     records: [],
+    replaySession: null,
+    importError: '',
+    customRules: loadLocalCustomRules(),
     config: { enabled: true, defaultUpstream: '', persist: true, port: 18090, host: '127.0.0.1' },
     addresses: { local: location.origin, lan: [] },
     selectedId: null,
@@ -46,6 +81,7 @@ const state = {
     expandedMsgKeys: new Set(),
     expandAllMsgs: false,
     showStatsBar: false,
+    showRulesBar: false,
     compareBaseByRec: new Map(),
     diffOnlyChanged: true,
     expandedDiffKeys: new Set(),
@@ -54,62 +90,8 @@ const state = {
     token: new URLSearchParams(location.search).get('token') || '',
 };
 
-function escapeHtml(str) {
-    return String(str ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-}
-
-function formatTime(ts) {
-    if (!ts) return '--:--:--';
-    const d = new Date(ts);
-    const pad = n => String(n).padStart(2, '0');
-    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-}
-
-function formatDuration(ms) {
-    if (!Number.isFinite(ms) || ms <= 0) return '0.0s';
-    return `${(ms / 1000).toFixed(ms < 10000 ? 2 : 1)}s`;
-}
-
-function formatChars(n) {
-    if (!Number.isFinite(n)) return '0';
-    if (n >= 10000) return `${(n / 10000).toFixed(2)}万字`;
-    return `${n.toLocaleString()}字`;
-}
-
-function prettyMaybeJson(str) {
-    if (typeof str !== 'string') return JSON.stringify(str ?? '', null, 2);
-    const t = str.trim();
-    if ((t.startsWith('{') && t.endsWith('}')) || (t.startsWith('[') && t.endsWith(']'))) {
-        try { return JSON.stringify(JSON.parse(t), null, 2); } catch { return str; }
-    }
-    return str;
-}
-
-async function copyText(text, btn) {
-    try {
-        await navigator.clipboard.writeText(text);
-    } catch {
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.setAttribute('readonly', '');
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        ta.setSelectionRange(0, text.length);
-        document.execCommand('copy');
-        ta.remove();
-    }
-    if (btn) {
-        const orig = btn.textContent;
-        btn.textContent = '已复制 ✓';
-        setTimeout(() => { btn.textContent = orig; }, 1200);
-    }
+function getActiveRecords() {
+    return state.replaySession ? state.replaySession.records : state.records;
 }
 
 function authHeaders(extra = {}) {
@@ -122,9 +104,6 @@ function authQuery(baseUrl) {
     return `${baseUrl}${sep}token=${encodeURIComponent(state.token)}`;
 }
 
-/**
- * 按当前页面视口宽高比动态自动调整窗口布局与侧边栏比例。
- */
 function applyDynamicLayout() {
     const vw = Math.round(window.visualViewport?.width || window.innerWidth || 1280);
     const vh = Math.round(window.visualViewport?.height || window.innerHeight || 800);
@@ -168,25 +147,11 @@ function updateDynamicUrls() {
     }
 }
 
-const catFiltersEl = document.getElementById('cat-filters');
-const sourceBarEl = document.getElementById('source-bar');
-const statsBarEl = document.getElementById('stats-bar');
-const toggleStatsBtn = document.getElementById('btn-toggle-stats');
-
-function getRecordCategoryId(r) {
-    if (r?.categoryId) return r.categoryId;
-    if (r?.sourceId === 'main') return r.taskLabel === '对话 / 静默生成' ? 'plot' : 'chat';
-    if (r?.sourceId === 'baibai' || r?.sourceId === 'shujuku') return 'memory';
-    if (r?.sourceId === 'xiaobaix') return 'plot';
-    if (r?.sourceId === 'vector') return 'vector';
-    return 'probe';
-}
-
 function getFilteredRecords(opts = {}) {
     const catFilter = opts.category ?? state.filterCategory;
     const srcFilter = opts.sourceLabel ?? state.filterSourceLabel;
     const kw = state.searchQuery.trim().toLowerCase();
-    return state.records.filter(r => {
+    return getActiveRecords().filter(r => {
         if (catFilter === 'error') {
             if (r.status !== 'error') return false;
         } else if (catFilter !== 'all') {
@@ -194,17 +159,50 @@ function getFilteredRecords(opts = {}) {
         }
         if (srcFilter !== 'all' && r.sourceLabel !== srcFilter) return false;
         if (kw) {
-            const hay = `${r.model} ${r.url} ${r.clientHint} ${r.categoryLabel || ''} ${r.sourceLabel} ${r.taskLabel} ${r.errorMessage} ${(r.rawReply || '').slice(0, 600)}`.toLowerCase();
+            const hay = `${r.model} ${r.url} ${r.clientHint || ''} ${r.categoryLabel || ''} ${r.sourceLabel} ${r.taskLabel} ${r.errorMessage} ${(r.rawReply || '').slice(0, 600)}`.toLowerCase();
             if (!hay.includes(kw)) return false;
         }
         return true;
     });
 }
 
+function renderReplayBanner() {
+    if (!replayBannerEl) return;
+    if (!state.replaySession && !state.importError) {
+        replayBannerEl.classList.add('hidden');
+        return;
+    }
+    replayBannerEl.classList.remove('hidden');
+    if (state.replaySession) {
+        const m = state.replaySession.meta;
+        replayBannerEl.classList.remove('replay-error');
+        replayBannerEl.innerHTML = `
+            <div class="replay-info">
+                <strong>📂 离线回放模式</strong>
+                <span>正在查看 <code>${escapeHtml(m.filename)}</code>（共 ${m.count} 条；本地反代后台实时记录保留 ${state.records.length} 条）</span>
+            </div>
+            <div class="card-actions">
+                <button type="button" class="btn-mini" data-action="import-json">更换文件</button>
+                <button type="button" class="btn-mini btn-active" data-action="exit-replay">返回实时反代</button>
+            </div>
+        `;
+    } else {
+        replayBannerEl.classList.add('replay-error');
+        replayBannerEl.innerHTML = `
+            <div class="replay-info">
+                <strong>⚠️ 导入失败</strong>
+                <span>${escapeHtml(state.importError)}</span>
+            </div>
+            <button type="button" class="btn-mini" data-action="dismiss-import-error">关闭</button>
+        `;
+    }
+}
+
 function renderFilterBars() {
-    const catCounts = { all: state.records.length, chat: 0, memory: 0, plot: 0, rewrite: 0, media: 0, vector: 0, probe: 0, error: 0 };
+    const all = getActiveRecords();
+    const catCounts = { all: all.length, chat: 0, memory: 0, plot: 0, rewrite: 0, media: 0, vector: 0, probe: 0, error: 0 };
     const sourceCounts = new Map();
-    for (const r of state.records) {
+    for (const r of all) {
         const cid = getRecordCategoryId(r);
         if (cid in catCounts) catCounts[cid] += 1;
         if (r.status === 'error') catCounts.error += 1;
@@ -258,31 +256,22 @@ function renderStatsBar() {
         return;
     }
     statsBarEl.classList.remove('hidden');
-    const summary = summarizeSessionRecords(state.records);
-    if (summary.totalCalls === 0) {
-        statsBarEl.innerHTML = '<div style="color:#94a3b8;">当前暂无捕获记录，发送消息后将按来源实时汇总调用次数与字数开销。</div>';
+    const summary = summarizeSessionRecords(getActiveRecords());
+    statsBarEl.innerHTML = renderStatsBarContentHtml(summary, state.filterSourceLabel, '');
+}
+
+function renderRulesBar() {
+    if (!rulesBarEl) return;
+    toggleRulesBtn?.classList.toggle('btn-active', state.showRulesBar);
+    if (toggleRulesBtn) {
+        toggleRulesBtn.textContent = state.customRules.length > 0 ? `🏷️ 规则 (${state.customRules.length})` : '🏷️ 规则';
+    }
+    if (!state.showRulesBar) {
+        rulesBarEl.classList.add('hidden');
         return;
     }
-    const tokenPart = summary.usageCount > 0
-        ? `<span>Token <strong>↑${summary.totalPromptTokens.toLocaleString()} / ↓${summary.totalCompletionTokens.toLocaleString()}</strong>${summary.avgCacheHitPct !== null ? ` · <em class="cache-ok">缓存命中 ${summary.avgCacheHitPct}%</em>` : ''}</span>`
-        : '';
-    const pills = summary.bySource.slice(0, 8).map(s => `
-        <button type="button" class="stat-pill ${state.filterSourceLabel === s.sourceLabel ? 'active' : ''}" data-source-filter="${escapeHtml(s.sourceLabel)}">
-            <strong>${escapeHtml(s.sourceLabel)}</strong>
-            <span>${s.count}次</span>
-            <span>入${formatCharsShort(s.inputChars)}</span>
-            ${s.errorCount > 0 ? `<span class="stat-err">${s.errorCount}错</span>` : ''}
-        </button>
-    `).join('');
-    statsBarEl.innerHTML = `
-        <div class="stats-overview">
-            <span>共 <strong>${summary.totalCalls}</strong> 次调用（成功 ${summary.successCount}${summary.errorCount ? ` · <em class="stat-err">失败 ${summary.errorCount}</em>` : ''}${summary.abortedCount ? ` · 中止 ${summary.abortedCount}` : ''}）</span>
-            <span>累计 <strong>入 ${formatCharsShort(summary.totalInputChars)} / 出 ${formatCharsShort(summary.totalOutputChars)}</strong></span>
-            ${tokenPart}
-            <span>总耗时 <strong>${formatDurationShort(summary.totalDurationMs)}</strong></span>
-        </div>
-        <div class="stats-pills">${pills}</div>
-    `;
+    rulesBarEl.classList.remove('hidden');
+    rulesBarEl.innerHTML = renderCustomRulesBarHtml(state.customRules, '');
 }
 
 function renderList() {
@@ -297,14 +286,7 @@ function renderList() {
 
     listEl.innerHTML = items.map(r => {
         const active = r.id === state.selectedId ? 'active' : '';
-        const errInfo = r.status === 'error' ? describeErrorStatus(r) : null;
-        const st = r.status === 'pending'
-            ? '<span class="status st-pending">进行中…</span>'
-            : r.status === 'success'
-                ? '<span class="status st-ok">成功</span>'
-                : r.status === 'aborted'
-                    ? '<span class="status st-abort">已中止</span>'
-                    : `<span class="status st-err" title="${escapeHtml(errInfo.headerSuffix)}">${escapeHtml(errInfo.badgeText)}</span>`;
+        const st = renderStatusBadgeHtml(r, '');
         const tm = computeTimingMetrics(r);
         const outChars = (r.rawReply || '').length + getToolCallsCharCount(r.toolCalls);
         const usageStr = r.usage
@@ -354,13 +336,7 @@ function renderReplyTab(r) {
         `);
     }
     if (r.toolCalls?.length) {
-        const inner = r.toolCalls.map((tc, i) => `
-            <div style="border-top:1px solid rgba(148,163,184,0.12);">
-                <div class="card-head" style="color:#fcd34d;"><span>#${i + 1} <strong>${escapeHtml(tc?.function?.name || tc?.name || 'tool')}</strong></span><button class="btn-mini" data-copy-tc="${i}">复制参数</button></div>
-                <pre class="pre">${escapeHtml(prettyMaybeJson(tc?.function?.arguments ?? tc?.arguments ?? tc))}</pre>
-            </div>
-        `).join('');
-        blocks.push(`<div class="card card-tools"><div class="card-head"><strong>工具调用 (Tool Calls · ${r.toolCalls.length} 个)</strong></div>${inner}</div>`);
+        blocks.push(renderToolCallsCardHtml(r.toolCalls, '', { copyJsonAttr: 'data-copy-tc', copyReadableAttr: 'data-copy-tc-readable' }));
     }
     blocks.push(`
         <div class="card">
@@ -396,12 +372,12 @@ function renderInputMsgCards(r) {
         return `
             <div class="msg-card">
                 <div class="msg-head">
-                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <div class="msg-title">
                         <span class="role role-${escapeHtml(m.role)}">${escapeHtml(m.role)}</span>
-                        <span style="font-size:11px;color:#94a3b8;">#${m.index}${m.name ? ` · ${escapeHtml(m.name)}` : ''}</span>
-                        <span style="font-size:11px;color:#94a3b8;">${formatChars(m.chars || 0)} (${pct}%)</span>
+                        <span class="msg-idx">#${m.index}${m.name ? ` · ${escapeHtml(m.name)}` : ''}</span>
+                        <span class="msg-size">${formatChars(m.chars || 0)} (${pct}%)</span>
                     </div>
-                    <div style="display:flex;gap:6px;">
+                    <div class="card-actions">
                         ${isLong ? `<button class="btn-mini" data-toggle-msg="${key}">${expanded ? '折叠' : '展开全文'}</button>` : ''}
                         <button class="btn-mini" data-copy-msg="${m.index}">复制</button>
                     </div>
@@ -476,116 +452,25 @@ function renderRawTab(r) {
 }
 
 function resolveCompareBase(r) {
+    const all = getActiveRecords();
     const chosenId = state.compareBaseByRec.get(r.id);
     if (chosenId !== undefined) {
-        const hit = state.records.find(x => x.id === chosenId && x.id !== r.id);
+        const hit = all.find(x => x.id === chosenId && x.id !== r.id);
         if (hit) return hit;
     }
-    return findDefaultCompareTarget(state.records, r);
+    return findDefaultCompareTarget(all, r);
 }
 
 function renderDiffTab(r) {
-    const candidates = state.records.filter(x => x.id !== r.id && Array.isArray(x.messages) && x.messages.length > 0);
-    if (candidates.length === 0) {
-        return '<div class="empty">至少捕获 2 条带消息输入的请求后，这里会自动对比前后两次最终上游输入并标出 Prompt Cache 失效断点。</div>';
-    }
-    const baseRec = resolveCompareBase(r) || candidates[0];
-    const cmp = compareRequestInputs(baseRec, r);
-    if (!cmp) return '<div class="empty">无法生成对比结果</div>';
-
-    const optHtml = candidates.map(c => {
-        const sel = c.id === baseRec.id ? 'selected' : '';
-        return `<option value="${c.id}" ${sel}>${escapeHtml(`#${c.id} [${c.sourceLabel || '请求'}] ${c.model || '(无模型)'} · ${formatTime(c.startedAt)} (${c.messages.length}条)`)}</option>`;
-    }).join('');
-    const deltaSign = cmp.totalCharDelta >= 0 ? '+' : '';
-    const tokDeltaHtml = cmp.promptTokenDelta !== null
-        ? `<span class="meta-pill">Prompt Token ${cmp.promptTokenDelta >= 0 ? '+' : ''}${cmp.promptTokenDelta.toLocaleString()}</span>`
-        : '';
-    const firstBreakHtml = cmp.firstDiff && cmp.firstDiff.kind !== 'added' ? `
-        <div class="diff-break-box">
-            <div class="diff-break-line diff-del"><span>基准 #${baseRec.id}</span><code>${escapeHtml(cmp.firstDiff.baseSnippet)}</code></div>
-            <div class="diff-break-line diff-add"><span>当前 #${r.id}</span><code>${escapeHtml(cmp.firstDiff.currSnippet)}</code></div>
-        </div>
-    ` : '';
-    const toolsCardHtml = cmp.toolsChanged ? `
-        <div class="card card-error">
-            <div class="card-head"><strong>🔥 tools 工具定义变动</strong><span>${cmp.toolsChanged.prevCount} → ${cmp.toolsChanged.currCount} 个 (${cmp.toolsChanged.charDelta >= 0 ? '+' : ''}${formatCharsShort(cmp.toolsChanged.charDelta)})</span></div>
-            <div class="kv"><div>工具定义变动会令整段 Prompt Cache 从头重建。</div></div>
-        </div>
-    ` : '';
-    const shownRows = state.diffOnlyChanged ? cmp.rows.filter(row => row.status !== 'same') : cmp.rows;
-    const rowsHtml = shownRows.length === 0
-        ? '<div class="empty">当前筛选下无变动消息（两次最终上游输入完全一致）。</div>'
-        : shownRows.map(row => {
-            const diffKey = `${baseRec.id}->${r.id}:${row.index}`;
-            const autoOpen = Boolean(row.isFirstBreak && row.status === 'modified');
-            const isOpenDiff = autoOpen ? !state.expandedDiffKeys.has(`closed:${diffKey}`) : state.expandedDiffKeys.has(diffKey);
-            const badgeHtml = row.status === 'same'
-                ? (row.inPrefix ? '<span class="diff-tag diff-tag-ok">✓ 缓存前缀</span>' : '<span class="diff-tag">一致</span>')
-                : row.status === 'modified'
-                    ? `<span class="diff-tag ${row.isFirstBreak ? 'diff-tag-break' : 'diff-tag-warn'}">${row.isFirstBreak ? '🔥 首次缓存断点' : '已改动'}</span>`
-                    : row.status === 'added'
-                        ? '<span class="diff-tag diff-tag-add">+ 新增消息</span>'
-                        : '<span class="diff-tag diff-tag-del">- 已移除</span>';
-            const charStr = row.status === 'same'
-                ? formatCharsShort(row.currChars)
-                : `${formatCharsShort(row.baseChars)} → ${formatCharsShort(row.currChars)} (${row.charDelta >= 0 ? '+' : ''}${formatCharsShort(row.charDelta)})`;
-            let bodyHtml = '';
-            if (isOpenDiff) {
-                if (row.status === 'modified') {
-                    const ld = computeLineDiff(row.baseMsg?.content || '', row.currMsg?.content || '');
-                    bodyHtml = `<div class="line-diff">${ld.hunks.map(h => h.type === 'skip'
-                        ? `<div class="dl dl-skip">${escapeHtml(h.text)}</div>`
-                        : `<div class="dl dl-${h.type}"><span class="dl-sign">${h.type === 'add' ? '+' : h.type === 'del' ? '-' : ' '}</span><span>${escapeHtml(h.text)}</span></div>`).join('')}</div>`;
-                } else if (row.status === 'added') {
-                    const t = row.currMsg?.content || '';
-                    bodyHtml = `<pre class="pre diff-add-pre">${escapeHtml(t.slice(0, 2400))}${t.length > 2400 ? '…' : ''}</pre>`;
-                } else if (row.status === 'removed') {
-                    const t = row.baseMsg?.content || '';
-                    bodyHtml = `<pre class="pre diff-del-pre">${escapeHtml(t.slice(0, 2400))}${t.length > 2400 ? '…' : ''}</pre>`;
-                } else {
-                    const t = row.currMsg?.content || '';
-                    bodyHtml = `<pre class="pre">${escapeHtml(t.slice(0, 400))}${t.length > 400 ? '…' : ''}</pre>`;
-                }
-            }
-            return `
-                <div class="msg-card diff-card-${row.status}${row.isFirstBreak ? ' diff-card-break' : ''}">
-                    <div class="msg-head">
-                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                            ${badgeHtml}
-                            <span class="role role-${escapeHtml(row.role || 'user')}">${escapeHtml(row.role || 'unknown')}</span>
-                            ${row.roleChanged ? `<span class="diff-tag diff-tag-del">原 ${escapeHtml(row.baseRole)}</span>` : ''}
-                            <span style="font-size:11px;color:#94a3b8;">#${row.index}${row.name ? ` · ${escapeHtml(row.name)}` : ''}</span>
-                            <span style="font-size:11px;color:#94a3b8;">${escapeHtml(charStr)}</span>
-                        </div>
-                        <button type="button" class="btn-mini" data-toggle-diff="${escapeHtml(diffKey)}" data-auto-open="${autoOpen ? '1' : '0'}">${isOpenDiff ? '收起对比' : '展开行级差异'}</button>
-                    </div>
-                    ${bodyHtml}
-                </div>
-            `;
-        }).join('');
-
-    return `
-        <div class="diff-toolbar">
-            <label class="diff-picker"><span>对比基准：</span><select class="select" id="diff-base-select">${optHtml}</select></label>
-            <button type="button" class="btn-mini ${state.diffOnlyChanged ? 'btn-active' : ''}" data-action="toggle-diff-only">${state.diffOnlyChanged ? `仅看变动 (${cmp.modifiedCount + cmp.addedCount + cmp.removedCount})` : `显示全部 (${cmp.rows.length})`}</button>
-        </div>
-        <div class="diff-verdict diff-verdict-${cmp.verdict.level}">
-            <div class="diff-verdict-top">
-                <strong>${escapeHtml(cmp.verdict.title)}</strong>
-                <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                    <span class="meta-pill">有效前缀一致度 ${cmp.effectiveCacheRatio}%</span>
-                    <span class="meta-pill">输入变化 ${deltaSign}${formatCharsShort(cmp.totalCharDelta)}</span>
-                    ${tokDeltaHtml}
-                </div>
-            </div>
-            <div style="font-size:12px;color:#cbd5e1;line-height:1.5;">${escapeHtml(cmp.verdict.detail)}</div>
-            <div class="diff-meter"><div class="diff-meter-fill diff-meter-${cmp.verdict.level}" style="width:${Math.max(2, Math.min(100, cmp.effectiveCacheRatio))}%"></div></div>
-            ${firstBreakHtml}
-        </div>
-        ${toolsCardHtml}
-        <div style="display:flex;flex-direction:column;gap:8px;">${rowsHtml}</div>
-    `;
+    return renderDiffTabSharedHtml({
+        record: r,
+        allRecords: getActiveRecords(),
+        baseRec: resolveCompareBase(r),
+        diffOnlyChanged: state.diffOnlyChanged,
+        expandedDiffKeys: state.expandedDiffKeys,
+        clsPrefix: '',
+        selectId: 'diff-base-select',
+    });
 }
 
 function renderDiagTab(r) {
@@ -609,9 +494,9 @@ function renderDiagTab(r) {
             <div class="card-head"><strong>本地反代抓包诊断（100% 最终上游真实报文）</strong></div>
             <div class="kv">
                 <div><span>业务大类：</span><strong>${escapeHtml(r.categoryLabel || '探针/其他')}</strong></div>
-                <div><span>来源归类：</span><strong>${escapeHtml(r.sourceLabel)} / ${escapeHtml(r.taskLabel)}</strong></div>
+                <div><span>来源归类：</span><strong>${escapeHtml(r.sourceLabel)} / ${escapeHtml(r.taskLabel)}${r.customRuleId ? '（自定义规则命中）' : ''}</strong></div>
                 <div><span>客户端识别：</span><strong>${escapeHtml(r.clientHint || '未知')}</strong></div>
-                <div><span>路由方式：</span><strong>${r.routeMode === 'dynamic' ? '动态前缀 (/proxy/...)' : '默认上游转发'}</strong></div>
+                <div><span>路由方式：</span><strong>${r.routeMode === 'dynamic' ? '动态前缀 (/proxy/...)' : (r.routeMode ? '默认上游转发' : '离线导入记录')}</strong></div>
                 <div><span>真实目标上游：</span><code>${escapeHtml(r.url)}</code></div>
                 <div><span>HTTP 状态：</span><strong>${r.httpStatus ?? '-'} ${escapeHtml(r.httpStatusText)}${r.status === 'error' ? escapeHtml(describeErrorStatus(r).diagNote) : ''}</strong></div>
                 <div><span>流式时间轴：</span><strong>${escapeHtml(timingRow)}</strong></div>
@@ -623,10 +508,16 @@ function renderDiagTab(r) {
             <div class="card-head"><strong>发往上游的请求头（密钥已打码）</strong></div>
             <pre class="pre">${escapeHtml(JSON.stringify(r.requestHeaders ?? {}, null, 2))}</pre>
         </div>
+        ${r.responseHeaders ? `
         <div class="card">
             <div class="card-head"><strong>上游响应头（敏感项已打码）</strong></div>
-            <pre class="pre">${escapeHtml(JSON.stringify(r.responseHeaders ?? {}, null, 2))}</pre>
-        </div>
+            <pre class="pre">${escapeHtml(JSON.stringify(r.responseHeaders, null, 2))}</pre>
+        </div>` : ''}
+        ${r.callerStack?.length ? `
+        <div class="card">
+            <div class="card-head"><strong>JS 调用栈（导入自扩展记录）</strong></div>
+            <pre class="pre">${escapeHtml(r.callerStack.join('\n'))}</pre>
+        </div>` : ''}
     `;
 }
 
@@ -634,9 +525,15 @@ function renderDetail() {
     const items = getFilteredRecords();
     const r = items.find(x => x.id === state.selectedId);
     if (!r) {
-        detailEl.innerHTML = '<div class="empty">请选择左侧任意一条记录查看 100% 最终上游真实输入与原始回复。</div>';
+        detailEl.innerHTML = '<div class="empty">请选择左侧任意一条记录查看 100% 最终上游真实输入与原始回复；或点击右上角「📂 导入」/ 直接拖入脱敏 JSON 离线回放。</div>';
         return;
     }
+
+    const all = getActiveRecords();
+    const baseRec = resolveCompareBase(r);
+    const cmpForDiag = baseRec ? compareRequestInputs(baseRec, r) : null;
+    const attrForDiag = (baseRec && cmpForDiag) ? analyzeCacheBreakAttribution(baseRec, r, cmpForDiag) : null;
+    const diagHints = diagnoseRecord(r, all, cmpForDiag, attrForDiag);
 
     const tm = computeTimingMetrics(r);
     const timingBadge = formatTimingBadge(r);
@@ -656,6 +553,12 @@ function renderDetail() {
     else if (state.activeTab === 'raw') bodyHtml = renderRawTab(r);
     else bodyHtml = renderDiagTab(r);
 
+    const singleExportHtml = state.replaySession
+        ? `<button type="button" class="btn-mini" data-action="export-replay-single-md">导出 MD</button>
+           <button type="button" class="btn-mini" data-action="export-replay-single-json">导出 JSON</button>`
+        : `<a class="btn-mini" style="text-decoration:none;" href="${authQuery(`/inspector/api/export?format=md&id=${r.id}`)}">导出 MD</a>
+           <a class="btn-mini" style="text-decoration:none;" href="${authQuery(`/inspector/api/export?format=json&id=${r.id}`)}">导出 JSON</a>`;
+
     detailEl.innerHTML = `
         <div class="detail-head">
             <div class="detail-title">
@@ -668,10 +571,9 @@ function renderDetail() {
                 ${cachePill}
                 <span class="meta-pill">${escapeHtml(usageBadge)}</span>
             </div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <div class="card-actions">
                 <button type="button" class="btn-mini btn-help" data-action="copy-help-card" title="复制不含聊天正文、已自动脱敏的精简 Markdown 诊断卡片">复制求助卡</button>
-                <a class="btn-mini" style="text-decoration:none;" href="${authQuery(`/inspector/api/export?format=md&id=${r.id}`)}">导出 MD</a>
-                <a class="btn-mini" style="text-decoration:none;" href="${authQuery(`/inspector/api/export?format=json&id=${r.id}`)}">导出 JSON</a>
+                ${singleExportHtml}
             </div>
         </div>
         <div class="tabs">
@@ -681,25 +583,90 @@ function renderDetail() {
             <button type="button" class="tab ${state.activeTab === 'raw' ? 'active' : ''}" data-tab="raw">原始响应包</button>
             <button type="button" class="tab ${state.activeTab === 'diag' ? 'active' : ''}" data-tab="diag">网络与诊断</button>
         </div>
-        <div class="detail-scroll">${bodyHtml}</div>
+        <div class="detail-scroll">
+            ${renderDiagnosticHintsHtml(diagHints, '')}
+            ${bodyHtml}
+        </div>
     `;
 }
 
 function renderAll() {
     toggleCaptureBtn.textContent = state.config.enabled ? '暂停录制' : '恢复录制';
     toggleCaptureBtn.classList.toggle('btn-warn', !state.config.enabled);
+    renderReplayBanner();
     renderFilterBars();
     renderStatsBar();
+    renderRulesBar();
     renderList();
-    if (document.activeElement?.id !== 'msg-search') {
+    if (document.activeElement?.id !== 'msg-search' && document.activeElement?.id !== 'diff-base-select' && document.activeElement?.id !== 'role-filter') {
         renderDetail();
     }
 }
 
+function loadImportedText(text, filename = 'imported-traffic.json') {
+    try {
+        const parsed = parseImportedTrafficJson(text, {
+            filename,
+            customRules: state.customRules,
+        });
+        state.replaySession = parsed;
+        state.importError = '';
+        state.filterCategory = 'all';
+        state.filterSourceLabel = 'all';
+        state.selectedId = parsed.records[0]?.id ?? null;
+        state.compareBaseByRec.clear();
+        state.expandedDiffKeys.clear();
+        state.expandedMsgKeys.clear();
+        if (state.layoutMode === 'portrait') {
+            state.mobileView = 'list';
+            appEl.dataset.mobileView = 'list';
+        }
+        renderAll();
+    } catch (err) {
+        state.importError = err instanceof Error ? err.message : String(err);
+        renderReplayBanner();
+    }
+}
+
+function handleImportFiles(fileList) {
+    const file = fileList?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => loadImportedText(String(reader.result || ''), file.name);
+    reader.onerror = () => {
+        state.importError = '读取本地文件失败';
+        renderReplayBanner();
+    };
+    reader.readAsText(file, 'utf-8');
+}
+
+async function applyCustomRulesUpdate(nextRules) {
+    state.customRules = saveLocalCustomRules(nextRules);
+    for (const r of state.records) applyCustomRulesToRecord(r, state.customRules);
+    if (state.replaySession) {
+        for (const r of state.replaySession.records) applyCustomRulesToRecord(r, state.customRules);
+    }
+    renderAll();
+    try {
+        await fetch('/inspector/api/config', {
+            method: 'POST',
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ customRules: state.customRules }),
+        });
+    } catch {
+        // 忽略同步失败，本地规则仍已保存生效
+    }
+}
+
 function upsertRecord(rec) {
+    if (state.customRules.length > 0) applyCustomRulesToRecord(rec, state.customRules);
     const idx = state.records.findIndex(x => x.id === rec.id);
     if (idx >= 0) state.records[idx] = rec;
     else state.records.unshift(rec);
+    if (state.replaySession) {
+        renderReplayBanner();
+        return;
+    }
     renderAll();
 }
 
@@ -713,7 +680,19 @@ async function init() {
     const data = await res.json();
     state.config = data.config;
     state.addresses = data.addresses;
-    state.records = data.records || [];
+    if (Array.isArray(data.config?.customRules) && data.config.customRules.length > 0) {
+        state.customRules = saveLocalCustomRules(data.config.customRules);
+    } else if (state.customRules.length > 0) {
+        fetch('/inspector/api/config', {
+            method: 'POST',
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ customRules: state.customRules }),
+        }).catch(() => {});
+    }
+    state.records = (data.records || []).map(r => {
+        if (state.customRules.length > 0) applyCustomRulesToRecord(r, state.customRules);
+        return r;
+    });
     defaultUpstreamEl.value = state.config.defaultUpstream || '';
     optPersistEl.checked = Boolean(state.config.persist);
     updateDynamicUrls();
@@ -727,17 +706,24 @@ async function init() {
     });
     es.addEventListener('clear', () => {
         state.records = [];
-        state.selectedId = null;
-        state.filterSourceLabel = 'all';
-        state.compareBaseByRec.clear();
-        state.expandedDiffKeys.clear();
-        state.mobileView = 'list';
-        appEl.dataset.mobileView = 'list';
+        if (!state.replaySession) {
+            state.selectedId = null;
+            state.filterSourceLabel = 'all';
+            state.compareBaseByRec.clear();
+            state.expandedDiffKeys.clear();
+            state.mobileView = 'list';
+            appEl.dataset.mobileView = 'list';
+        }
         renderAll();
     });
     es.addEventListener('config', (e) => {
         try {
-            Object.assign(state.config, JSON.parse(e.data));
+            const cfg = JSON.parse(e.data);
+            Object.assign(state.config, cfg);
+            if (Array.isArray(cfg.customRules)) {
+                state.customRules = saveLocalCustomRules(cfg.customRules);
+                for (const r of state.records) applyCustomRulesToRecord(r, state.customRules);
+            }
             defaultUpstreamEl.value = state.config.defaultUpstream || '';
             optPersistEl.checked = Boolean(state.config.persist);
             renderAll();
@@ -745,10 +731,58 @@ async function init() {
     });
 }
 
+// 拖拽导入 JSON / JSONL
+let dragCounter = 0;
+appEl.addEventListener('dragenter', (e) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    dragCounter += 1;
+    appEl.classList.add('drag-over');
+});
+appEl.addEventListener('dragover', (e) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+});
+appEl.addEventListener('dragleave', () => {
+    dragCounter = Math.max(0, dragCounter - 1);
+    if (dragCounter === 0) appEl.classList.remove('drag-over');
+});
+appEl.addEventListener('drop', (e) => {
+    dragCounter = 0;
+    appEl.classList.remove('drag-over');
+    if (!e.dataTransfer?.files?.length) return;
+    e.preventDefault();
+    handleImportFiles(e.dataTransfer.files);
+});
+
+importFileInput?.addEventListener('change', (e) => {
+    handleImportFiles(e.target.files);
+    e.target.value = '';
+});
+
 // 交互事件绑定
 toggleStatsBtn?.addEventListener('click', () => {
     state.showStatsBar = !state.showStatsBar;
+    if (state.showStatsBar && state.layoutMode === 'portrait' && state.mobileView === 'detail') {
+        state.mobileView = 'list';
+        appEl.dataset.mobileView = 'list';
+        renderList();
+    }
     renderStatsBar();
+});
+
+toggleRulesBtn?.addEventListener('click', () => {
+    state.showRulesBar = !state.showRulesBar;
+    if (state.showRulesBar && state.layoutMode === 'portrait' && state.mobileView === 'detail') {
+        state.mobileView = 'list';
+        appEl.dataset.mobileView = 'list';
+        renderList();
+    }
+    renderRulesBar();
+});
+
+document.getElementById('btn-import-json')?.addEventListener('click', () => {
+    importFileInput?.click();
 });
 
 document.getElementById('btn-setup').addEventListener('click', () => {
@@ -789,14 +823,37 @@ toggleCaptureBtn.addEventListener('click', async () => {
 });
 
 document.getElementById('btn-clear').addEventListener('click', async () => {
+    if (state.replaySession) {
+        state.replaySession = null;
+        state.importError = '';
+        state.selectedId = state.records[0]?.id ?? null;
+        renderAll();
+        return;
+    }
     await fetch('/inspector/api/clear', { method: 'POST', headers: authHeaders() });
 });
 
 document.getElementById('btn-export-md').addEventListener('click', () => {
+    if (state.replaySession) {
+        const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        downloadTextFile(`stti-replay-${ts}.md`, buildSharedExportMarkdown(getFilteredRecords()), 'text/markdown;charset=utf-8');
+        return;
+    }
     location.href = authQuery('/inspector/api/export?format=md');
 });
 
 document.getElementById('btn-export-json').addEventListener('click', () => {
+    if (state.replaySession) {
+        const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        downloadTextFile(`stti-replay-${ts}.json`, JSON.stringify({
+            exportedAt: new Date().toISOString(),
+            exporter: 'ST-Traffic-Inspector Replay Export',
+            redacted: true,
+            count: getFilteredRecords().length,
+            records: getFilteredRecords(),
+        }, null, 2), 'application/json;charset=utf-8');
+        return;
+    }
     location.href = authQuery('/inspector/api/export?format=json');
 });
 
@@ -806,13 +863,20 @@ listSearchEl.addEventListener('input', () => {
     renderDetail();
 });
 
+rulesBarEl?.addEventListener('change', (e) => {
+    const toggleId = e.target?.dataset?.ruleToggle;
+    if (!toggleId) return;
+    const next = state.customRules.map(r => (r.id === toggleId ? { ...r, enabled: e.target.checked } : r));
+    void applyCustomRulesUpdate(next);
+});
+
 appEl.addEventListener('click', (e) => {
     const btn = e.target.closest('button, .item');
     if (!btn) return;
 
     if (btn.dataset.copyTarget) {
         const el = document.getElementById(btn.dataset.copyTarget);
-        if (el) copyText(el.textContent || '', btn);
+        if (el) copyTextWithFeedback(el.textContent || '', btn);
         return;
     }
 
@@ -858,20 +922,68 @@ appEl.addEventListener('click', (e) => {
         return;
     }
 
-    if (btn.dataset.action === 'back-to-list') {
+    if (btn.dataset.ruleDelete) {
+        const next = state.customRules.filter(r => r.id !== btn.dataset.ruleDelete);
+        void applyCustomRulesUpdate(next);
+        return;
+    }
+
+    const action = btn.dataset.action;
+    if (action === 'back-to-list') {
         state.mobileView = 'list';
         appEl.dataset.mobileView = 'list';
         renderList();
         return;
     }
-
-    if (btn.dataset.action === 'toggle-expand-all') {
+    if (action === 'import-json') {
+        importFileInput?.click();
+        return;
+    }
+    if (action === 'exit-replay') {
+        state.replaySession = null;
+        state.importError = '';
+        state.selectedId = state.records[0]?.id ?? null;
+        state.filterCategory = 'all';
+        state.filterSourceLabel = 'all';
+        state.compareBaseByRec.clear();
+        state.expandedDiffKeys.clear();
+        renderAll();
+        return;
+    }
+    if (action === 'dismiss-import-error') {
+        state.importError = '';
+        renderReplayBanner();
+        return;
+    }
+    if (action === 'close-rules') {
+        state.showRulesBar = false;
+        renderRulesBar();
+        return;
+    }
+    if (action === 'add-custom-rule') {
+        const matchType = rulesBarEl?.querySelector('[data-rule-field="matchType"]')?.value || 'keyword';
+        const patternEl = rulesBarEl?.querySelector('[data-rule-field="pattern"]');
+        const pattern = String(patternEl?.value || '').trim();
+        if (!pattern) {
+            patternEl?.focus();
+            return;
+        }
+        const categoryId = rulesBarEl?.querySelector('[data-rule-field="categoryId"]')?.value || 'probe';
+        const sourceLabel = String(rulesBarEl?.querySelector('[data-rule-field="sourceLabel"]')?.value || '').trim();
+        const taskLabel = String(rulesBarEl?.querySelector('[data-rule-field="taskLabel"]')?.value || '').trim();
+        const next = [
+            ...state.customRules,
+            { id: `r_${Date.now().toString(36)}`, enabled: true, matchType, pattern, categoryId, sourceLabel, taskLabel },
+        ];
+        void applyCustomRulesUpdate(next);
+        return;
+    }
+    if (action === 'toggle-expand-all') {
         state.expandAllMsgs = !state.expandAllMsgs;
         renderDetail();
         return;
     }
-
-    if (btn.dataset.action === 'toggle-diff-only') {
+    if (action === 'toggle-diff-only') {
         state.diffOnlyChanged = !state.diffOnlyChanged;
         renderDetail();
         return;
@@ -899,36 +1011,53 @@ appEl.addEventListener('click', (e) => {
         return;
     }
 
-    const r = state.records.find(x => x.id === state.selectedId);
+    const r = getActiveRecords().find(x => x.id === state.selectedId);
     if (!r) return;
 
-    if (btn.dataset.action === 'copy-help-card') {
+    if (action === 'copy-help-card') {
+        const all = getActiveRecords();
         const baseRec = resolveCompareBase(r);
         const cmp = baseRec ? compareRequestInputs(baseRec, r) : null;
-        copyText(buildDiagnosticCardMarkdown(r, cmp), btn);
+        const attr = (baseRec && cmp) ? analyzeCacheBreakAttribution(baseRec, r, cmp) : null;
+        const hints = diagnoseRecord(r, all, cmp, attr);
+        copyTextWithFeedback(buildDiagnosticCardMarkdown(r, cmp, attr, hints), btn);
+        return;
+    }
+    if (action === 'export-replay-single-md') {
+        downloadTextFile(`st-request-${r.id}.md`, buildSharedExportMarkdown([r]), 'text/markdown;charset=utf-8');
+        return;
+    }
+    if (action === 'export-replay-single-json') {
+        downloadTextFile(`st-request-${r.id}.json`, JSON.stringify({ exportedAt: new Date().toISOString(), redacted: true, count: 1, records: [r] }, null, 2), 'application/json;charset=utf-8');
         return;
     }
 
     if (btn.dataset.copyMsg !== undefined) {
         const m = r.messages?.[Number(btn.dataset.copyMsg)];
-        if (m) copyText(m.content, btn);
+        if (m) copyTextWithFeedback(m.content, btn);
+        return;
+    }
+    if (btn.dataset.copyTcReadable !== undefined) {
+        const tc = r.toolCalls?.[Number(btn.dataset.copyTcReadable)];
+        const fields = tc ? extractReadableToolFields(tc?.function?.arguments ?? tc?.arguments ?? tc) : null;
+        if (fields) copyTextWithFeedback(fields.map(f => `[${f.key}]\n${f.value}`).join('\n\n'), btn);
         return;
     }
     if (btn.dataset.copyTc !== undefined) {
         const tc = r.toolCalls?.[Number(btn.dataset.copyTc)];
-        if (tc) copyText(prettyMaybeJson(tc?.function?.arguments ?? tc?.arguments ?? tc), btn);
+        if (tc) copyTextWithFeedback(prettyMaybeJson(tc?.function?.arguments ?? tc?.arguments ?? tc), btn);
         return;
     }
     if (btn.dataset.copyField) {
         const f = btn.dataset.copyField;
-        if (f === 'error') copyText(r.errorMessage, btn);
-        else if (f === 'reasoning') copyText(r.reasoning, btn);
-        else if (f === 'rawReply') copyText(r.rawReply, btn);
-        else if (f === 'tools') copyText(JSON.stringify(r.tools ?? [], null, 2), btn);
-        else if (f === 'rawResponsePreview') copyText(r.rawResponsePreview, btn);
-        else if (f === 'rawRequestBody') copyText(typeof r.rawRequestBody === 'string' ? r.rawRequestBody : JSON.stringify(r.rawRequestBody ?? {}, null, 2), btn);
+        if (f === 'error') copyTextWithFeedback(r.errorMessage, btn);
+        else if (f === 'reasoning') copyTextWithFeedback(r.reasoning, btn);
+        else if (f === 'rawReply') copyTextWithFeedback(r.rawReply, btn);
+        else if (f === 'tools') copyTextWithFeedback(JSON.stringify(r.tools ?? [], null, 2), btn);
+        else if (f === 'rawResponsePreview') copyTextWithFeedback(r.rawResponsePreview, btn);
+        else if (f === 'rawRequestBody') copyTextWithFeedback(typeof r.rawRequestBody === 'string' ? r.rawRequestBody : JSON.stringify(r.rawRequestBody ?? {}, null, 2), btn);
         else if (f === 'allMessages') {
-            copyText((r.messages || []).map(m => `=== [${m.index}] ${m.role} ===\n${m.content}`).join('\n\n'), btn);
+            copyTextWithFeedback((r.messages || []).map(m => `=== [${m.index}] ${m.role} ===\n${m.content}`).join('\n\n'), btn);
         }
     }
 });
@@ -949,5 +1078,11 @@ detailEl.addEventListener('input', (e) => {
         updateInputMsgListOnly();
     }
 });
+
+// 便于自动化测试或高级用户直接以脚本导入文本回放
+globalThis.STTIProxyUI = {
+    importTrafficText: loadImportedText,
+    getActiveRecords,
+};
 
 init();
